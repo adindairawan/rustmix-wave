@@ -68,6 +68,33 @@ impl RtcDateTime {
             self.year, self.month, self.day, self.hour, self.minute, self.second
         )
     }
+
+    /// Return whole seconds from `self` until `target` when `target` is later
+    /// and both timestamps use valid 2000..=2099 calendar fields.
+    #[must_use]
+    pub fn seconds_until(self, target: Self) -> Option<u64> {
+        let start = self.seconds_since_2000()?;
+        let end = target.seconds_since_2000()?;
+        (end > start).then(|| end - start)
+    }
+
+    fn seconds_since_2000(self) -> Option<u64> {
+        validate_datetime(self).ok()?;
+        let mut days = 0_u64;
+        for year in 2000..self.year {
+            days += if is_leap_year(year) { 366 } else { 365 };
+        }
+        for month in 1..self.month {
+            days += u64::from(days_in_month(self.year, month));
+        }
+        days += u64::from(self.day - 1);
+        Some(
+            days * 86_400
+                + u64::from(self.hour) * 3_600
+                + u64::from(self.minute) * 60
+                + u64::from(self.second),
+        )
+    }
 }
 
 /// Result of RTC startup normalization.
@@ -442,5 +469,31 @@ mod tests {
             year_end.shift_minutes(10).date_time(),
             "2027-01-01  00:05:02"
         );
+    }
+
+    #[test]
+    fn computes_seconds_until_future_alarm_timestamps() {
+        let now = RtcDateTime {
+            year: 2024,
+            month: 2,
+            day: 28,
+            weekday: 3,
+            hour: 23,
+            minute: 30,
+            second: 15,
+        };
+        let next_leap_morning = RtcDateTime {
+            year: 2024,
+            month: 2,
+            day: 29,
+            weekday: 4,
+            hour: 6,
+            minute: 30,
+            second: 0,
+        };
+        // 7 hours minus 15 seconds = 25,185 seconds.
+        assert_eq!(now.seconds_until(next_leap_morning), Some(25_185));
+        assert_eq!(next_leap_morning.seconds_until(now), None);
+        assert_eq!(now.seconds_until(now), None);
     }
 }

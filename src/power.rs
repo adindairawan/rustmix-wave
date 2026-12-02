@@ -16,6 +16,8 @@ const STATUS1: u8 = 0x00;
 const STATUS2: u8 = 0x01;
 const IC_TYPE: u8 = 0x03;
 const AXP2101_CHIP_ID: u8 = 0x4A;
+const PMU_COMMON_CONFIG: u8 = 0x10;
+const SOFT_PWROFF_BIT: u8 = 1 << 0;
 const PWRON_STATUS: u8 = 0x20;
 const PWRON_SOURCE_PWRON_PIN_BIT: u8 = 1 << 0;
 const PWRON_SOURCE_VBUS_BIT: u8 = 1 << 2;
@@ -85,6 +87,17 @@ pub const fn should_stay_asleep_on_boot(input: BootSleepDecisionInput) -> bool {
         return true;
     }
     input.reset_is_poweron && input.power_on_source.vbus_insert
+}
+
+/// Return `true` when turning off / timing out should cut power cleanly via
+/// AXP2101 hardware `PWROFF` (~20–40 uA standby) rather than keeping `DCDC1`
+/// (`3.3V`) energized in ESP32-S3 deep sleep.
+///
+/// Deep sleep is preserved whenever an alarm is armed/active (so MCU timer wake
+/// can still ring) or when USB VBUS is present (so charging continues cleanly).
+#[must_use]
+pub const fn should_use_pmic_power_off(alarm_active_or_armed: bool, vbus_present: bool) -> bool {
+    !alarm_active_or_armed && !vbus_present
 }
 
 /// Power contract consumed by the panel driver.
@@ -193,9 +206,20 @@ where
     /// detection intact.
     pub fn prepare_for_deep_sleep(&mut self) -> Result<()> {
         self.update_bits(LDO_ONOFF_CTRL0, ALDO3_ENABLE_BIT, false)?;
-        self.update_bits(ADC_CHANNEL_CTRL, 1 << 0, false)?;
+        self.write_register(ADC_CHANNEL_CTRL, 0x00)?;
         self.update_bits(INTEN2, POWER_KEY_EVENT_MASK, false)?;
         self.write_register(INTSTS2, POWER_KEY_EVENT_MASK)
+    }
+
+    /// Initiate AXP2101 software power-off (`PMU_COMMON_CONFIG` `0x10` bit 0).
+    ///
+    /// This powers down `DCDC1` (`3.3V`) and all peripheral LDOs completely so
+    /// the ESP32-S3, SD card, audio codec, speaker amp, and sensors draw zero
+    /// current until the physical `PWR` button or USB VBUS is applied.
+    pub fn power_off(&mut self) -> Result<()> {
+        self.verify_present()?;
+        let _ = self.prepare_for_deep_sleep();
+        self.update_bits(PMU_COMMON_CONFIG, SOFT_PWROFF_BIT, true)
     }
 
     /// Read `(vbus_good, battery_connected)` directly from `STATUS1` (`0x00`)
@@ -339,10 +363,10 @@ mod tests {
     }
 
     #[test]
-    fn prepare_for_deep_sleep_disables_aldo3_and_battery_adc_and_clears_pek_irq() {
+    fn prepare_for_deep_sleep_disables_aldo3_and_all_adcs_and_clears_pek_irq() {
         let mut regs = [0_u8; 256];
         regs[usize::from(super::LDO_ONOFF_CTRL0)] = 0xFF;
-        regs[usize::from(super::ADC_CHANNEL_CTRL)] = 0x05;
+        regs[usize::from(super::ADC_CHANNEL_CTRL)] = 0x1F;
         let mut pmic = super::Axp2101::new(MockAxpI2c {
             regs,
             writes: Vec::new(),
@@ -352,11 +376,41 @@ mod tests {
             pmic.i2c.regs[usize::from(super::LDO_ONOFF_CTRL0)] & super::ALDO3_ENABLE_BIT,
             0
         );
-        assert_eq!(pmic.i2c.regs[usize::from(super::ADC_CHANNEL_CTRL)], 0x04);
+        assert_eq!(pmic.i2c.regs[usize::from(super::ADC_CHANNEL_CTRL)], 0x00);
         assert!(pmic
             .i2c
             .writes
             .contains(&(super::INTSTS2, crate::power_key::POWER_KEY_EVENT_MASK)));
+    }
+
+    #[test]
+    fn power_off_sets_soft_pwroff_bit_while_preserving_other_config_bits() {
+        let mut regs = [0_u8; 256];
+        regs[usize::from(super::IC_TYPE)] = super::AXP2101_CHIP_ID;
+        regs[usize::from(super::PMU_COMMON_CONFIG)] = 0x30;
+        regs[usize::from(super::LDO_ONOFF_CTRL0)] = 0xFF;
+        regs[usize::from(super::ADC_CHANNEL_CTRL)] = 0x0F;
+        let mut pmic = super::Axp2101::new(MockAxpI2c {
+            regs,
+            writes: Vec::new(),
+        });
+        pmic.power_off().unwrap();
+        assert_eq!(pmic.i2c.regs[usize::from(super::PMU_COMMON_CONFIG)], 0x31);
+        assert_eq!(
+            pmic.i2c.regs[usize::from(super::LDO_ONOFF_CTRL0)] & super::ALDO3_ENABLE_BIT,
+            0
+        );
+        assert_eq!(pmic.i2c.regs[usize::from(super::ADC_CHANNEL_CTRL)], 0x00);
+    }
+
+    #[test]
+    fn pmic_power_off_policy_falls_back_to_deep_sleep_for_alarms_or_vbus() {
+        use super::should_use_pmic_power_off;
+
+        assert!(should_use_pmic_power_off(false, false));
+        assert!(!should_use_pmic_power_off(true, false));
+        assert!(!should_use_pmic_power_off(false, true));
+        assert!(!should_use_pmic_power_off(true, true));
     }
 
     #[test]

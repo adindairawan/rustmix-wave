@@ -70,7 +70,9 @@ mod firmware {
             PanelGlobalReason, PanelRefreshCoordinator, PanelRefreshPlan, PanelRefreshRequest,
             PANEL_PARTIAL_REFRESH_LIMIT,
         },
-        power::{should_stay_asleep_on_boot, Axp2101, BootSleepDecisionInput},
+        power::{
+            should_stay_asleep_on_boot, should_use_pmic_power_off, Axp2101, BootSleepDecisionInput,
+        },
         power_key::{
             PowerKeyEvent, SleepWakeGuard, SleepWakeGuardDecision, POWER_KEY_POLL_MS,
             POWER_KEY_WAKE_GUARD_QUIET_MS,
@@ -132,6 +134,8 @@ mod firmware {
         );
 
         unsafe {
+            sys::gpio_deep_sleep_hold_dis();
+            let _ = sys::gpio_hold_dis(sys::gpio_num_t_GPIO_NUM_39);
             let _ = sys::rtc_gpio_hold_dis(sys::gpio_num_t_GPIO_NUM_0);
             let _ = sys::rtc_gpio_deinit(sys::gpio_num_t_GPIO_NUM_0);
         }
@@ -185,7 +189,7 @@ mod firmware {
                 drop(imu);
                 drop(panel_power);
                 drop(shared_i2c);
-                enter_deep_sleep_isolated();
+                enter_deep_sleep_isolated(None);
             }
         }
         if persisted_sleep {
@@ -789,6 +793,27 @@ mod firmware {
                 // Wait for any button release quiet window
                 FreeRtos::delay_ms(POWER_KEY_WAKE_GUARD_QUIET_MS as u32);
 
+                let alarm_armed = alarm_engine.should_poll();
+                let alarm_wake_seconds = if alarm_armed {
+                    board_services
+                        .read_rtc()
+                        .ok()
+                        .and_then(|rtc| {
+                            let local_now = state.regional.localize_rtc(rtc);
+                            alarm_engine
+                                .next_occurrence()
+                                .and_then(|next| local_now.seconds_until(next.local))
+                        })
+                        .map(|secs| secs.max(5))
+                } else {
+                    None
+                };
+                let vbus_present = board_services.is_vbus_present();
+                let use_pmic_power_off = should_use_pmic_power_off(alarm_armed, vbus_present);
+                info!(
+                    "rustmix-wave=sleep-power-policy pmic-power-off={use_pmic_power_off} alarm-armed={alarm_armed} vbus-present={vbus_present} alarm-wake-seconds={alarm_wake_seconds:?}"
+                );
+
                 // Power down ES8311 codec, QMI8658 IMU, and AXP2101 ADC before releasing I2C/SPI/SDMMC drivers
                 if let Some(runtime) = audio_runtime.as_mut() {
                     runtime.shutdown_for_sleep();
@@ -799,15 +824,32 @@ mod firmware {
                 drop(voice_playback);
                 drop(audio_runtime);
                 drop(panel);
-                drop(board_services);
-                drop(shared_i2c);
                 drop(network_runtime);
                 drop(_mounted_sd);
                 drop(buttons);
                 drop(back_button);
                 drop(rtc_alarm_interrupt);
                 write_persisted_sleep_flag(true);
-                enter_deep_sleep_isolated();
+                if use_pmic_power_off {
+                    match board_services.power_off() {
+                        Ok(()) => {
+                            info!("rustmix-wave=pmic-power-off status=issued rail=dcdc1-off");
+                            drop(board_services);
+                            drop(shared_i2c);
+                            // Wait briefly for AXP2101 to cut DCDC1; fall back to hardened deep sleep if VBUS appeared.
+                            FreeRtos::delay_ms(200);
+                        }
+                        Err(error) => {
+                            warn!("rustmix-wave=pmic-power-off status=failed fallback=deep-sleep error={error:#}");
+                            drop(board_services);
+                            drop(shared_i2c);
+                        }
+                    }
+                } else {
+                    drop(board_services);
+                    drop(shared_i2c);
+                }
+                enter_deep_sleep_isolated(alarm_wake_seconds);
             }};
         }
 
@@ -3207,9 +3249,9 @@ mod firmware {
         }
     }
 
-    fn enter_deep_sleep_isolated() -> ! {
+    fn enter_deep_sleep_isolated(alarm_wakeup_seconds: Option<u64>) -> ! {
         unsafe {
-            // Isolate/reset all non-wake peripheral GPIOs (SDMMC, I2S, SPI/EPD, I2C, buttons) so they don't leak current
+            // Isolate/reset all non-wake peripheral GPIOs (SDMMC, I2S, SPI/EPD, I2C, buttons, RTC INT) so they don't leak current
             for gpio in [
                 sys::gpio_num_t_GPIO_NUM_3,
                 sys::gpio_num_t_GPIO_NUM_4,
@@ -3228,9 +3270,11 @@ mod firmware {
                 sys::gpio_num_t_GPIO_NUM_17,
                 sys::gpio_num_t_GPIO_NUM_18,
                 sys::gpio_num_t_GPIO_NUM_21,
-                sys::gpio_num_t_GPIO_NUM_39,
+                sys::gpio_num_t_GPIO_NUM_38,
+                sys::gpio_num_t_GPIO_NUM_40,
                 sys::gpio_num_t_GPIO_NUM_41,
                 sys::gpio_num_t_GPIO_NUM_42,
+                sys::gpio_num_t_GPIO_NUM_45,
                 sys::gpio_num_t_GPIO_NUM_46,
                 sys::gpio_num_t_GPIO_NUM_47,
                 sys::gpio_num_t_GPIO_NUM_48,
@@ -3240,6 +3284,19 @@ mod firmware {
                 let _ = sys::gpio_pulldown_dis(gpio);
                 let _ = sys::gpio_set_direction(gpio, sys::gpio_mode_t_GPIO_MODE_DISABLE);
             }
+
+            // Hold GPIO39 (active-high speaker amplifier enable) LOW so the Class-D
+            // amp cannot float ON while DCDC1 remains live during deep sleep.
+            sys::gpio_reset_pin(sys::gpio_num_t_GPIO_NUM_39);
+            let _ = sys::gpio_pullup_dis(sys::gpio_num_t_GPIO_NUM_39);
+            let _ = sys::gpio_pulldown_en(sys::gpio_num_t_GPIO_NUM_39);
+            let _ = sys::gpio_set_direction(
+                sys::gpio_num_t_GPIO_NUM_39,
+                sys::gpio_mode_t_GPIO_MODE_OUTPUT,
+            );
+            let _ = sys::gpio_set_level(sys::gpio_num_t_GPIO_NUM_39, 0);
+            let _ = sys::gpio_hold_en(sys::gpio_num_t_GPIO_NUM_39);
+            sys::gpio_deep_sleep_hold_en();
 
             // Clear any prior wake sources and isolate floating RTC GPIOs
             let _ =
@@ -3267,6 +3324,9 @@ mod firmware {
                     1u64 << 0,
                     sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW,
                 );
+            }
+            if let Some(wake_seconds) = alarm_wakeup_seconds {
+                let _ = sys::esp_sleep_enable_timer_wakeup(wake_seconds.saturating_mul(1_000_000));
             }
             sys::esp_deep_sleep_disable_rom_logging();
             FreeRtos::delay_ms(50);

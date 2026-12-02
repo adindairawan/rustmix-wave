@@ -233,6 +233,23 @@ where
         }
     }
 
+    /// Check directly from AXP2101 `STATUS1` whether USB VBUS is present.
+    pub fn is_vbus_present(&mut self) -> bool {
+        self.power
+            .read_boot_charge_probe()
+            .map(|(vbus_good, _)| vbus_good)
+            .unwrap_or(false)
+    }
+
+    /// Initiate AXP2101 hardware power-off (`PWROFF`) after putting optional
+    /// I2C peripherals into standby.
+    pub fn power_off(&mut self) -> anyhow::Result<()> {
+        if let Err(error) = self.imu.enter_sleep() {
+            warn!("sample-services: QMI8658 sleep entry failed: {error:#}");
+        }
+        self.power.power_off()
+    }
+
     /// Capture a best-effort status snapshot. Each optional field remains
     /// independent so one absent sensor cannot blank unrelated status values.
     pub fn read_snapshot<D: DelayNs>(&mut self, delay: &mut D) -> BoardSnapshot {
