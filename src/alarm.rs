@@ -21,6 +21,13 @@ pub const MAX_SNOOZE_MINUTES: u8 = 60;
 pub const DEFAULT_SNOOZE_MINUTES: u8 = 10;
 /// Bound the next-occurrence search to one leap-year window.
 const MAX_SEARCH_DAYS: i32 = 370;
+/// Wake this long before an alarm so boot time and small timer drift do not
+/// push the device past the scheduled minute.
+pub const ALARM_WAKE_LEAD_SECONDS: u64 = 90;
+/// Shortest deep-sleep timer used for an imminent alarm.
+const MIN_ALARM_WAKE_SECONDS: u64 = 5;
+/// Ring an alarm late, rather than not at all, within this window.
+pub const MISSED_ALARM_GRACE_SECONDS: u64 = 30 * 60;
 
 pub const SUN: u8 = 1 << 0;
 pub const MON: u8 = 1 << 1;
@@ -251,6 +258,61 @@ pub struct AlarmPollOutcome {
     pub schedule_changed: bool,
 }
 
+/// Alarm state carried across a deep-sleep restart.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AlarmSleepState {
+    pub next: Option<ScheduledOccurrence>,
+    pub snooze: Option<ScheduledOccurrence>,
+}
+
+/// Pack an occurrence as decimal `YYYYMMDDhhmmssIS` (alarm index, snooze flag).
+#[must_use]
+pub fn encode_occurrence(value: &ScheduledOccurrence) -> Option<u64> {
+    let index = u64::try_from(value.alarm_index).ok()?;
+    (value.alarm_index < MAX_ALARMS)
+        .then(|| datetime_key(value.local) * 100 + index * 10 + u64::from(value.snooze))
+}
+
+/// Decode [`encode_occurrence`] output, rejecting malformed values.
+#[must_use]
+pub fn decode_occurrence(raw: u64) -> Option<ScheduledOccurrence> {
+    let field = |divisor: u64| (raw / divisor % 100) as u8;
+    let year = u16::try_from(raw / 1_000_000_000_000).ok()?;
+    let (month, day) = (field(10_000_000_000), field(100_000_000));
+    let (hour, minute, second) = (field(1_000_000), field(10_000), field(100));
+    let alarm_index = (raw / 10 % 10) as usize;
+    let valid = (2000..=2099).contains(&year)
+        && (1..=days_in_month(year, month)).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second < 60
+        && alarm_index < MAX_ALARMS
+        && raw % 10 <= 1;
+    valid.then(|| ScheduledOccurrence {
+        alarm_index,
+        local: RtcDateTime {
+            year,
+            month,
+            day,
+            weekday: weekday_for_date(year, month, day),
+            hour,
+            minute,
+            second,
+        },
+        snooze: raw % 10 == 1,
+    })
+}
+
+/// Deep-sleep timer length that wakes the device shortly before `target`.
+#[must_use]
+pub fn alarm_wake_delay_seconds(now: RtcDateTime, target: RtcDateTime) -> Option<u64> {
+    now.seconds_until(target).map(|seconds| {
+        seconds
+            .saturating_sub(ALARM_WAKE_LEAD_SECONDS)
+            .max(MIN_ALARM_WAKE_SECONDS)
+    })
+}
+
 /// Runtime alarm engine. Persistent definitions are loaded once from SD.
 #[derive(Clone, Debug)]
 pub struct AlarmEngine {
@@ -260,6 +322,7 @@ pub struct AlarmEngine {
     active: Option<ActiveAlarm>,
     editor: Option<AlarmEditorSnapshot>,
     snooze_until: Option<ScheduledOccurrence>,
+    missed: Option<ScheduledOccurrence>,
     next: Option<ScheduledOccurrence>,
     config_loaded: bool,
     hardware_programmed: bool,
@@ -276,6 +339,7 @@ impl Default for AlarmEngine {
             active: None,
             editor: None,
             snooze_until: None,
+            missed: None,
             next: None,
             config_loaded: false,
             hardware_programmed: false,
@@ -365,9 +429,38 @@ impl AlarmEngine {
         self.next.clone()
     }
 
+    /// Refresh the schedule and return the state to save before deep sleep.
+    pub fn prepare_for_sleep(&mut self, now_local: RtcDateTime) -> AlarmSleepState {
+        self.recompute_next(now_local);
+        AlarmSleepState {
+            next: self.next.clone(),
+            snooze: self.snooze_until.clone(),
+        }
+    }
+
+    /// Restore a snooze, and queue an alarm that came due while the device was
+    /// asleep. Upcoming alarms are recomputed from the loaded definitions.
+    pub fn restore_after_sleep(&mut self, saved: AlarmSleepState, now_local: RtcDateTime) {
+        self.snooze_until = saved.snooze.filter(|value| value.snooze);
+        self.missed = saved.next.filter(|value| {
+            !value.snooze
+                && value.alarm_index < self.alarms.len()
+                && is_recently_missed(value.local, now_local)
+        });
+        self.recompute_next(now_local);
+    }
+
     /// Recompute the earliest upcoming local occurrence.
     pub fn recompute_next(&mut self, now_local: RtcDateTime) -> bool {
         let previous = self.next.clone();
+        // Drop a snooze that is too old to ring so it cannot linger as armed.
+        if self.snooze_until.as_ref().is_some_and(|value| {
+            datetime_key(value.local) < datetime_key(now_local)
+                && !same_minute(value.local, now_local)
+                && !is_recently_missed(value.local, now_local)
+        }) {
+            self.snooze_until = None;
+        }
         let mut next = self
             .snooze_until
             .clone()
@@ -390,6 +483,7 @@ impl AlarmEngine {
     pub fn should_poll(&self) -> bool {
         self.active.is_some()
             || self.snooze_until.is_some()
+            || self.missed.is_some()
             || self.alarms.iter().any(|alarm| alarm.enabled)
     }
 
@@ -416,6 +510,7 @@ impl AlarmEngine {
             return outcome;
         }
         self.last_trigger_key = Some(trigger_key);
+        self.missed = None;
         let name = self
             .alarms
             .get(next.alarm_index)
@@ -439,9 +534,12 @@ impl AlarmEngine {
 
     fn due_occurrence(&self, now_local: RtcDateTime) -> Option<ScheduledOccurrence> {
         if let Some(snooze) = self.snooze_until.as_ref() {
-            if same_minute(snooze.local, now_local) {
+            if same_minute(snooze.local, now_local) || is_recently_missed(snooze.local, now_local) {
                 return Some(snooze.clone());
             }
+        }
+        if let Some(missed) = self.missed.as_ref() {
+            return Some(missed.clone());
         }
         self.alarms.iter().enumerate().find_map(|(index, alarm)| {
             (alarm.enabled && alarm_matches_local_minute(alarm, now_local)).then_some(
@@ -826,6 +924,12 @@ pub fn weekday_mask_label(mask: u8) -> String {
         .join("|")
 }
 
+/// Return whether `due` passed no more than the grace window before `now`.
+fn is_recently_missed(due: RtcDateTime, now: RtcDateTime) -> bool {
+    due.seconds_until(now)
+        .is_some_and(|late| late <= MISSED_ALARM_GRACE_SECONDS)
+}
+
 fn same_minute(left: RtcDateTime, right: RtcDateTime) -> bool {
     datetime_key_minute(left) == datetime_key_minute(right)
 }
@@ -954,6 +1058,109 @@ alarm=Flight,05:45,2026-06-10,on,once\n",
         engine.apply_button(ButtonEvent::Down, due);
         engine.apply_button(ButtonEvent::Select, due);
         assert!(!engine.snapshot().alarms[0].enabled);
+    }
+
+    /// Encode, decode and reload the way a deep-sleep restart does.
+    fn restart(
+        engine: &mut AlarmEngine,
+        config: &str,
+        asleep: RtcDateTime,
+        awake: RtcDateTime,
+    ) -> AlarmEngine {
+        let saved = engine.prepare_for_sleep(asleep);
+        let round_trip = |value: Option<ScheduledOccurrence>| {
+            value.map(|value| decode_occurrence(encode_occurrence(&value).unwrap()).unwrap())
+        };
+        let restored = AlarmSleepState {
+            next: round_trip(saved.next.clone()),
+            snooze: round_trip(saved.snooze.clone()),
+        };
+        assert_eq!(restored, saved);
+        let mut engine = AlarmEngine::parse(config).unwrap();
+        engine.restore_after_sleep(restored, awake);
+        engine
+    }
+
+    #[test]
+    fn snooze_survives_deep_sleep_restart() {
+        // A second alarm before the snooze must not displace it.
+        let config = "alarm=A,07:30,daily,on,recurring\nalarm=B,07:35,daily,on,recurring\n";
+        let mut engine = AlarmEngine::parse(config).unwrap();
+        let due = local(2026, 6, 3, 3, 7, 30);
+        assert!(engine.poll(due, false).triggered);
+        engine.apply_button(ButtonEvent::Select, due);
+        let mut engine = restart(&mut engine, config, due, local(2026, 6, 3, 3, 7, 34));
+        assert!(!engine.poll(local(2026, 6, 3, 3, 7, 34), false).triggered);
+        let second = local(2026, 6, 3, 3, 7, 35);
+        assert!(engine.poll(second, false).triggered);
+        assert!(!engine.snapshot().active.unwrap().snoozed);
+        engine.active = None;
+        assert!(engine.poll(local(2026, 6, 3, 3, 7, 40), false).triggered);
+        assert!(engine.snapshot().active.unwrap().snoozed);
+    }
+
+    #[test]
+    fn alarm_missed_during_sleep_rings_once_within_grace() {
+        let config = "alarm=Daily,07:30,daily,on,recurring\n";
+        let asleep = local(2026, 6, 2, 2, 23, 0);
+        let late = local(2026, 6, 3, 3, 7, 33);
+        let mut engine = AlarmEngine::parse(config).unwrap();
+        let mut woken = restart(&mut engine, config, asleep, late);
+        assert!(woken.poll(late, false).triggered);
+        woken.dismiss_active(late);
+        assert!(!woken.poll(local(2026, 6, 3, 3, 7, 34), false).triggered);
+
+        let too_late = local(2026, 6, 3, 3, 8, 1);
+        let mut woken = restart(&mut engine, config, asleep, too_late);
+        assert!(!woken.poll(too_late, false).triggered);
+    }
+
+    #[test]
+    fn early_wake_rings_only_at_the_scheduled_minute() {
+        let config = "alarm=Daily,07:30,daily,on,recurring\n";
+        let mut engine = AlarmEngine::parse(config).unwrap();
+        let early = local(2026, 6, 3, 3, 7, 29);
+        let mut engine = restart(&mut engine, config, local(2026, 6, 2, 2, 23, 0), early);
+        assert!(!engine.poll(early, false).triggered);
+        assert!(engine.poll(local(2026, 6, 3, 3, 7, 30), false).triggered);
+    }
+
+    #[test]
+    fn expired_alarms_and_snoozes_do_not_hold_the_device_in_deep_sleep() {
+        let now = local(2026, 6, 4, 4, 9, 0);
+        let mut engine = AlarmEngine::parse("alarm=Once,08:00,2026-06-03,on,once\n").unwrap();
+        engine.snooze_until = Some(ScheduledOccurrence {
+            alarm_index: 0,
+            local: local(2026, 6, 3, 3, 8, 10),
+            snooze: true,
+        });
+        assert_eq!(engine.prepare_for_sleep(now), AlarmSleepState::default());
+    }
+
+    #[test]
+    fn ringing_alarm_still_schedules_its_next_occurrence_before_sleep() {
+        let mut engine = AlarmEngine::parse("alarm=Daily,07:30,daily,on,recurring\n").unwrap();
+        let due = local(2026, 6, 3, 3, 7, 30);
+        assert!(engine.poll(due, false).triggered);
+        let next = engine.prepare_for_sleep(due).next.unwrap();
+        assert_eq!(next.local, local(2026, 6, 4, 4, 7, 30));
+    }
+
+    #[test]
+    fn wake_timer_leads_the_alarm_with_a_floor() {
+        let now = local(2026, 6, 3, 3, 7, 0);
+        let half_past = local(2026, 6, 3, 3, 7, 30);
+        assert_eq!(alarm_wake_delay_seconds(now, half_past), Some(1_710));
+        let next_minute = local(2026, 6, 3, 3, 7, 1);
+        assert_eq!(alarm_wake_delay_seconds(now, next_minute), Some(5));
+        assert_eq!(alarm_wake_delay_seconds(half_past, now), None);
+    }
+
+    #[test]
+    fn rejects_malformed_saved_occurrences() {
+        for raw in [0, u64::MAX, 2026_13_01_07_30_00_00, 2026_02_30_07_30_00_00] {
+            assert_eq!(decode_occurrence(raw), None);
+        }
     }
 
     #[test]

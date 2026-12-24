@@ -491,8 +491,8 @@ The firmware selects a random image from `/sdcard/RUSTMIX/SLEEP`, suspends netwo
 
 | State at sleep entry | Sleep type | Wake with |
 | --- | --- | --- |
-| No alarm enabled, no USB power | Full power-off | Power |
-| Alarm enabled or USB connected | Deep sleep | BOOT, or the alarm timer |
+| No upcoming alarm, no USB power | Full power-off | Power |
+| Upcoming alarm or USB connected | Deep sleep | BOOT, or the alarm timer |
 
 Waking restarts the firmware, so it does not return to the previous screen. Connecting USB while the device is off charges it without waking the display.
 

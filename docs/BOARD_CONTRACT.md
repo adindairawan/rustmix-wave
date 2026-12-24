@@ -29,8 +29,8 @@ Power-key product behavior:
 ```text
 Short Power press   Open display-maintenance menu
 Long Power press    Enter random sleep-image mode
-Wake Power press    Start after full power-off (no alarm enabled, no USB)
-Wake BOOT press     Restart from deep sleep (alarm enabled or USB present)
+Wake Power press    Start after full power-off (no upcoming alarm, no USB)
+Wake BOOT press     Restart from deep sleep (upcoming alarm or USB present)
 ```
 
 ## Storage

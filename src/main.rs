@@ -34,7 +34,10 @@ mod firmware {
     };
     use log::{info, warn};
     use waveshare_epd397_rust_app::{
-        alarm::{AlarmEngine, AlarmSnapshot, AlarmUiOutcome, ALARMS_CONFIG_PATH},
+        alarm::{
+            alarm_wake_delay_seconds, decode_occurrence, encode_occurrence, AlarmEngine,
+            AlarmSleepState, AlarmSnapshot, AlarmUiOutcome, ALARMS_CONFIG_PATH,
+        },
         app::{
             display::{DisplayPreferences, DISPLAY_CONFIG_PATH},
             render_current_screen, AppState, ScreenRoute, ALARM_POLL_SECONDS,
@@ -536,7 +539,16 @@ mod firmware {
         log_board_snapshot(state.board, state.regional);
         board_services.set_imu_active(false);
         if let Some(rtc) = state.board.rtc {
-            alarm_engine.recompute_next(state.regional.localize_rtc(rtc));
+            let local_now = state.regional.localize_rtc(rtc);
+            let saved = read_persisted_alarm_state();
+            info!(
+                "rustmix-wave=alarm-sleep-state status=restored next={} snooze={}",
+                saved.next.is_some(),
+                saved.snooze.is_some()
+            );
+            alarm_engine.restore_after_sleep(saved, local_now);
+            // Consume the saved state so a later reboot cannot ring it again.
+            write_persisted_alarm_state(&AlarmSleepState::default());
         }
         sync_alarm_hardware(&mut alarm_engine, &mut board_services, state.regional);
         state.update_alarm_snapshot(alarm_engine.snapshot());
@@ -793,21 +805,24 @@ mod firmware {
                 // Wait for any button release quiet window
                 FreeRtos::delay_ms(POWER_KEY_WAKE_GUARD_QUIET_MS as u32);
 
-                let alarm_armed = alarm_engine.should_poll();
-                let alarm_wake_seconds = if alarm_armed {
-                    board_services
-                        .read_rtc()
-                        .ok()
-                        .and_then(|rtc| {
-                            let local_now = state.regional.localize_rtc(rtc);
-                            alarm_engine
-                                .next_occurrence()
-                                .and_then(|next| local_now.seconds_until(next.local))
-                        })
-                        .map(|secs| secs.max(5))
+                let local_now = board_services
+                    .read_rtc()
+                    .ok()
+                    .or(state.board.rtc)
+                    .map(|rtc| state.regional.localize_rtc(rtc));
+                let alarm_sleep_state = local_now
+                    .map(|now| alarm_engine.prepare_for_sleep(now))
+                    .unwrap_or_default();
+                // Expired alarms do not count as armed. Without a clock, stay
+                // conservative and treat any enabled alarm as armed.
+                let alarm_armed = if local_now.is_some() {
+                    alarm_sleep_state.next.is_some()
                 } else {
-                    None
+                    alarm_engine.should_poll()
                 };
+                let alarm_wake_seconds = local_now
+                    .zip(alarm_sleep_state.next.as_ref())
+                    .and_then(|(now, next)| alarm_wake_delay_seconds(now, next.local));
                 let vbus_present = board_services.is_vbus_present();
                 let use_pmic_power_off = should_use_pmic_power_off(alarm_armed, vbus_present);
                 info!(
@@ -829,6 +844,7 @@ mod firmware {
                 drop(buttons);
                 drop(back_button);
                 drop(rtc_alarm_interrupt);
+                write_persisted_alarm_state(&alarm_sleep_state);
                 write_persisted_sleep_flag(true);
                 if use_pmic_power_off {
                     match board_services.power_off() {
@@ -3182,6 +3198,8 @@ mod firmware {
 
     const NVS_SLEEP_NAMESPACE: &str = "rustmix_pm";
     const NVS_SLEEP_KEY: &str = "sleeping";
+    const NVS_ALARM_NEXT_KEY: &str = "alarm_next";
+    const NVS_ALARM_SNOOZE_KEY: &str = "alarm_snooze";
 
     fn init_nvs_default_partition() -> bool {
         unsafe {
@@ -3220,6 +3238,83 @@ mod firmware {
             let ok = sys::nvs_get_u8(handle, key.as_ptr(), &mut value) == sys::ESP_OK;
             sys::nvs_close(handle);
             ok && value == 1
+        }
+    }
+
+    /// Read alarm state saved at sleep entry. Missing keys decode as `None`.
+    fn read_persisted_alarm_state() -> AlarmSleepState {
+        let mut saved = AlarmSleepState::default();
+        let Ok(namespace) = CString::new(NVS_SLEEP_NAMESPACE) else {
+            return saved;
+        };
+        if !init_nvs_default_partition() {
+            return saved;
+        }
+        unsafe {
+            let mut handle: sys::nvs_handle_t = 0;
+            if sys::nvs_open(
+                namespace.as_ptr(),
+                sys::nvs_open_mode_t_NVS_READONLY,
+                &mut handle,
+            ) != sys::ESP_OK
+            {
+                return saved;
+            }
+            for (name, slot) in [
+                (NVS_ALARM_NEXT_KEY, &mut saved.next),
+                (NVS_ALARM_SNOOZE_KEY, &mut saved.snooze),
+            ] {
+                let Ok(key) = CString::new(name) else {
+                    continue;
+                };
+                let mut value: u64 = 0;
+                if sys::nvs_get_u64(handle, key.as_ptr(), &mut value) == sys::ESP_OK {
+                    *slot = decode_occurrence(value);
+                }
+            }
+            sys::nvs_close(handle);
+        }
+        saved
+    }
+
+    fn write_persisted_alarm_state(saved: &AlarmSleepState) {
+        let Ok(namespace) = CString::new(NVS_SLEEP_NAMESPACE) else {
+            return;
+        };
+        if !init_nvs_default_partition() {
+            return;
+        }
+        unsafe {
+            let mut handle: sys::nvs_handle_t = 0;
+            if sys::nvs_open(
+                namespace.as_ptr(),
+                sys::nvs_open_mode_t_NVS_READWRITE,
+                &mut handle,
+            ) != sys::ESP_OK
+            {
+                warn!("rustmix-wave=alarm-sleep-state status=save-failed reason=nvs-open");
+                return;
+            }
+            for (name, slot) in [
+                (NVS_ALARM_NEXT_KEY, &saved.next),
+                (NVS_ALARM_SNOOZE_KEY, &saved.snooze),
+            ] {
+                let Ok(key) = CString::new(name) else {
+                    continue;
+                };
+                let err = match slot.as_ref().and_then(encode_occurrence) {
+                    Some(value) => sys::nvs_set_u64(handle, key.as_ptr(), value),
+                    None => match sys::nvs_erase_key(handle, key.as_ptr()) {
+                        sys::ESP_ERR_NVS_NOT_FOUND => sys::ESP_OK,
+                        err => err,
+                    },
+                };
+                if err != sys::ESP_OK {
+                    warn!("rustmix-wave=alarm-sleep-state status=save-failed key={name} err={err}");
+                }
+            }
+            let _ = sys::nvs_commit(handle);
+            sys::nvs_close(handle);
         }
     }
 
