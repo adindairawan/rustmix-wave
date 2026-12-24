@@ -7,7 +7,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -29,6 +30,8 @@ pub const EPUB_MANIFEST_LIMIT: usize = 2048;
 pub const EPUB_SPINE_LIMIT: usize = 1024;
 /// Maximum TOC records rendered by the Reader UI.
 pub const EPUB_TOC_LIMIT: usize = 1024;
+/// Maximum ZIP directory bytes read while looking up only a title.
+const EPUB_TITLE_DIRECTORY_LIMIT: usize = 1024 * 1024;
 /// Dedicated parser-worker stack budget.
 pub const EPUB_PARSER_WORKER_STACK_BYTES: usize = 24 * 1024;
 /// Lightweight OPF-title worker stack budget.
@@ -136,6 +139,123 @@ struct ZipArchive {
     entries: Vec<ZipEntry>,
 }
 
+impl ZipEntry {
+    fn check_limits(&self) -> Result<(), String> {
+        let entry = self;
+        if entry.flags & 0x0001 != 0 {
+            return Err(format!(
+                "Encrypted EPUB member is unsupported: {}",
+                entry.name
+            ));
+        }
+        if entry.compressed_size > EPUB_MEMBER_COMPRESSED_LIMIT {
+            return Err(format!(
+                "EPUB member compressed size is too large: {}",
+                entry.name
+            ));
+        }
+        if entry.uncompressed_size > EPUB_MEMBER_UNCOMPRESSED_LIMIT {
+            return Err(format!(
+                "EPUB member expanded size is too large: {}",
+                entry.name
+            ));
+        }
+        Ok(())
+    }
+
+    fn inflate(&self, compressed: &[u8]) -> Result<Vec<u8>, String> {
+        let entry = self;
+        let output = match entry.method {
+            0 => compressed.to_vec(),
+            8 => decompress_to_vec(compressed)
+                .map_err(|error| format!("EPUB deflate failed for {}: {error:?}", entry.name))?,
+            method => {
+                return Err(format!(
+                    "Unsupported EPUB compression method {method} for {}",
+                    entry.name
+                ))
+            }
+        };
+        if output.len() > EPUB_MEMBER_UNCOMPRESSED_LIMIT {
+            return Err(format!("EPUB member expanded beyond limit: {}", entry.name));
+        }
+        if entry.uncompressed_size != 0 && output.len() != entry.uncompressed_size {
+            return Err(format!("EPUB member size mismatch: {}", entry.name));
+        }
+        Ok(output)
+    }
+}
+
+/// Parse ZIP central-directory records.
+fn parse_directory(bytes: &[u8], entry_count: usize) -> Result<Vec<ZipEntry>, String> {
+    let mut entries = Vec::new();
+    let mut cursor = 0;
+    for _ in 0..entry_count {
+        if read_u32(bytes, cursor)? != 0x0201_4B50 {
+            return Err("EPUB ZIP central record signature mismatch".into());
+        }
+        let flags = read_u16(bytes, cursor + 8)?;
+        let method = read_u16(bytes, cursor + 10)?;
+        let compressed_size = read_u32(bytes, cursor + 20)? as usize;
+        let uncompressed_size = read_u32(bytes, cursor + 24)? as usize;
+        let name_len = read_u16(bytes, cursor + 28)? as usize;
+        let extra_len = read_u16(bytes, cursor + 30)? as usize;
+        let comment_len = read_u16(bytes, cursor + 32)? as usize;
+        let local_header_offset = read_u32(bytes, cursor + 42)? as usize;
+        let name_start = cursor + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "EPUB ZIP filename overflow".to_string())?;
+        if name_end > bytes.len() {
+            return Err("EPUB ZIP filename exceeds directory".into());
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..name_end]).replace('\\', "/");
+        entries.push(ZipEntry {
+            name,
+            flags,
+            method,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        });
+        cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|value| value.checked_add(comment_len))
+            .ok_or_else(|| "EPUB ZIP central record overflow".to_string())?;
+        if cursor > bytes.len() {
+            return Err("EPUB ZIP central record exceeds directory".into());
+        }
+    }
+    Ok(entries)
+}
+
+fn read_range(file: &mut File, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| format!("EPUB seek failed: {error}"))?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes)
+        .map_err(|error| format!("EPUB read failed: {error}"))?;
+    Ok(bytes)
+}
+
+/// Read one member from an open EPUB without loading the rest of the archive.
+fn read_member(file: &mut File, entries: &[ZipEntry], name: &str) -> Result<String, String> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| format!("EPUB member missing: {name}"))?;
+    entry.check_limits()?;
+    let offset = entry.local_header_offset as u64;
+    let header = read_range(file, offset, 30)?;
+    if read_u32(&header, 0)? != 0x0403_4B50 {
+        return Err(format!("EPUB local ZIP header mismatch: {name}"));
+    }
+    let skip = 30 + u64::from(read_u16(&header, 26)?) + u64::from(read_u16(&header, 28)?);
+    let compressed = read_range(file, offset + skip, entry.compressed_size)?;
+    let text = String::from_utf8_lossy(&entry.inflate(&compressed)?).into_owned();
+    Ok(text.trim_start_matches('\u{FEFF}').to_string())
+}
+
 impl ZipArchive {
     fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let bytes =
@@ -159,44 +279,7 @@ impl ZipArchive {
         if central_end > bytes.len() {
             return Err("EPUB ZIP directory exceeds archive".into());
         }
-        let mut entries = Vec::new();
-        let mut cursor = central_offset;
-        for _ in 0..entry_count {
-            if read_u32(&bytes, cursor)? != 0x0201_4B50 {
-                return Err("EPUB ZIP central record signature mismatch".into());
-            }
-            let flags = read_u16(&bytes, cursor + 8)?;
-            let method = read_u16(&bytes, cursor + 10)?;
-            let compressed_size = read_u32(&bytes, cursor + 20)? as usize;
-            let uncompressed_size = read_u32(&bytes, cursor + 24)? as usize;
-            let name_len = read_u16(&bytes, cursor + 28)? as usize;
-            let extra_len = read_u16(&bytes, cursor + 30)? as usize;
-            let comment_len = read_u16(&bytes, cursor + 32)? as usize;
-            let local_header_offset = read_u32(&bytes, cursor + 42)? as usize;
-            let name_start = cursor + 46;
-            let name_end = name_start
-                .checked_add(name_len)
-                .ok_or_else(|| "EPUB ZIP filename overflow".to_string())?;
-            if name_end > central_end {
-                return Err("EPUB ZIP filename exceeds directory".into());
-            }
-            let name = String::from_utf8_lossy(&bytes[name_start..name_end]).replace('\\', "/");
-            entries.push(ZipEntry {
-                name,
-                flags,
-                method,
-                compressed_size,
-                uncompressed_size,
-                local_header_offset,
-            });
-            cursor = name_end
-                .checked_add(extra_len)
-                .and_then(|value| value.checked_add(comment_len))
-                .ok_or_else(|| "EPUB ZIP central record overflow".to_string())?;
-            if cursor > central_end {
-                return Err("EPUB ZIP central record exceeds directory".into());
-            }
-        }
+        let entries = parse_directory(&bytes[central_offset..central_end], entry_count)?;
         Ok(Self { bytes, entries })
     }
 
@@ -215,24 +298,7 @@ impl ZipArchive {
         let entry = self
             .entry(name)
             .ok_or_else(|| format!("EPUB member missing: {name}"))?;
-        if entry.flags & 0x0001 != 0 {
-            return Err(format!(
-                "Encrypted EPUB member is unsupported: {}",
-                entry.name
-            ));
-        }
-        if entry.compressed_size > EPUB_MEMBER_COMPRESSED_LIMIT {
-            return Err(format!(
-                "EPUB member compressed size is too large: {}",
-                entry.name
-            ));
-        }
-        if entry.uncompressed_size > EPUB_MEMBER_UNCOMPRESSED_LIMIT {
-            return Err(format!(
-                "EPUB member expanded size is too large: {}",
-                entry.name
-            ));
-        }
+        entry.check_limits()?;
         let offset = entry.local_header_offset;
         if read_u32(&self.bytes, offset)? != 0x0403_4B50 {
             return Err(format!("EPUB local ZIP header mismatch: {}", entry.name));
@@ -250,25 +316,7 @@ impl ZipArchive {
         if data_end > self.bytes.len() {
             return Err(format!("EPUB ZIP member exceeds archive: {}", entry.name));
         }
-        let compressed = &self.bytes[data_start..data_end];
-        let output = match entry.method {
-            0 => compressed.to_vec(),
-            8 => decompress_to_vec(compressed)
-                .map_err(|error| format!("EPUB deflate failed for {}: {error:?}", entry.name))?,
-            method => {
-                return Err(format!(
-                    "Unsupported EPUB compression method {method} for {}",
-                    entry.name
-                ))
-            }
-        };
-        if output.len() > EPUB_MEMBER_UNCOMPRESSED_LIMIT {
-            return Err(format!("EPUB member expanded beyond limit: {}", entry.name));
-        }
-        if entry.uncompressed_size != 0 && output.len() != entry.uncompressed_size {
-            return Err(format!("EPUB member size mismatch: {}", entry.name));
-        }
-        Ok(output)
+        entry.inflate(&self.bytes[data_start..data_end])
     }
 }
 
@@ -614,9 +662,37 @@ pub fn open_epub_on_worker(path: impl AsRef<Path>) -> Result<EpubDocument, Strin
 }
 
 fn read_epub_title(path: impl AsRef<Path>) -> Result<String, String> {
-    let archive = ZipArchive::open(path)?;
-    let (_, package, _) = epub_package(&archive)?;
-    Ok(package_title(&package))
+    let mut file = File::open(path).map_err(|error| format!("EPUB open failed: {error}"))?;
+    let size = file
+        .seek(SeekFrom::End(0))
+        .map_err(|error| format!("EPUB seek failed: {error}"))?;
+    // The end record is normally in the last few bytes; a ZIP comment can push
+    // it up to 64 KB back.
+    let mut directory = None;
+    for window in [1024_u64, 22 + 0xFFFF] {
+        let length = window.min(size);
+        let tail = read_range(&mut file, size - length, length as usize)?;
+        if let Some(eocd) = find_eocd(&tail) {
+            directory = Some((
+                read_u16(&tail, eocd + 10)? as usize,
+                read_u32(&tail, eocd + 12)? as usize,
+                u64::from(read_u32(&tail, eocd + 16)?),
+            ));
+            break;
+        }
+    }
+    let (count, length, offset) =
+        directory.ok_or_else(|| "EPUB ZIP end record missing".to_string())?;
+    if count > EPUB_ARCHIVE_ENTRY_LIMIT || length > EPUB_TITLE_DIRECTORY_LIMIT {
+        return Err("EPUB ZIP directory is too large".into());
+    }
+    let entries = parse_directory(&read_range(&mut file, offset, length)?, count)?;
+    let container = read_member(&mut file, &entries, "META-INF/container.xml")?;
+    let rootfile = first_open_tag(&container, "rootfile")
+        .and_then(|tag| attribute(tag, "full-path"))
+        .ok_or_else(|| "EPUB container rootfile missing".to_string())?;
+    let opf_path = rootfile.trim_start_matches('/').replace('\\', "/");
+    Ok(package_title(&read_member(&mut file, &entries, &opf_path)?))
 }
 
 pub fn read_epub_title_on_worker(path: impl AsRef<Path>) -> Result<String, String> {

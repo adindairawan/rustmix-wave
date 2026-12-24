@@ -1542,7 +1542,7 @@ impl ReaderUiState {
     }
 
     pub fn refresh_library(&mut self) {
-        match scan_txt_library(&self.books_root) {
+        match scan_library(&self.books_root, &self.books) {
             Ok(books) => {
                 self.books = books;
                 self.library_error = None;
@@ -1553,8 +1553,30 @@ impl ReaderUiState {
             }
         }
         let fanfic_path = Path::new(&self.books_root).join("FANFIC");
-        self.fanfics = scan_fanfic_library(&fanfic_path).unwrap_or_default();
+        self.fanfics = scan_fanfics(&fanfic_path, &self.fanfics).unwrap_or_default();
+        self.refresh_saved_titles();
         self.library_selected = 0;
+    }
+
+    /// Saved records keep the title from when they were written, which may still
+    /// be a short file name.
+    fn refresh_saved_titles(&mut self) {
+        let saved = self
+            .recent
+            .iter_mut()
+            .chain(self.positions.iter_mut())
+            .chain(self.bookmarks.iter_mut())
+            .chain(self.resume.iter_mut());
+        for location in saved {
+            let scanned = self
+                .books
+                .iter()
+                .chain(self.fanfics.iter())
+                .find(|book| book.path == location.path);
+            if let Some(book) = scanned {
+                location.title.clone_from(&book.title);
+            }
+        }
     }
 
     /// Enter the Library on Recent, or on Books while nothing has been read yet.
@@ -2426,7 +2448,7 @@ impl ReaderUiState {
 
         let mut session_book = book.clone();
         if !document.title.trim().is_empty() {
-            session_book.title = document.title.clone();
+            session_book.title = display_title(&document.title, &book.title);
         }
         let is_fanfic = session_book.path.contains("FANFIC") || book.ao3.is_some();
         // Only for Fanfic: a layout rebuild reopens this record, and AO3 data on
@@ -2801,6 +2823,11 @@ fn wrap_plain_str(input: &str, max_chars: usize) -> Vec<String> {
 
 /// Scan one bounded Reader library[cite: 5].
 pub fn scan_txt_library(root: impl AsRef<Path>) -> Result<Vec<ReaderBook>, String> {
+    scan_library(root, &[])
+}
+
+/// Scan a folder, reusing titles of unchanged files from the previous scan.
+fn scan_library(root: impl AsRef<Path>, known: &[ReaderBook]) -> Result<Vec<ReaderBook>, String> {
     let root = root.as_ref();
     let mut books = Vec::new();
     let entries =
@@ -2813,7 +2840,7 @@ pub fn scan_txt_library(root: impl AsRef<Path>) -> Result<Vec<ReaderBook>, Strin
         let Some(format) = book_format_from_path(&path) else {
             continue;
         };
-        let metadata = entry.metadata().ok();
+        let metadata = fs::metadata(&path).ok();
         let size_bytes = metadata.as_ref().map_or(0, |meta| meta.len());
         let modified_seconds = metadata
             .and_then(|meta| meta.modified().ok())
@@ -2824,16 +2851,29 @@ pub fn scan_txt_library(root: impl AsRef<Path>) -> Result<Vec<ReaderBook>, Strin
             .and_then(|value| value.to_str())
             .unwrap_or("Untitled book")
             .to_string();
-        let title = if format == BookFormat::Epub && size_bytes <= 512 * 1024 {
-            read_epub_title_on_worker(&path)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or(fallback_title)
+        let path_text = path.to_string_lossy().into_owned();
+        let unchanged = known.iter().find(|book| {
+            book.path == path_text
+                && book.size_bytes == size_bytes
+                && book.modified_seconds == modified_seconds
+        });
+        let title = if let Some(book) = unchanged {
+            book.title.clone()
         } else {
-            fallback_title
+            let embedded = match format {
+                BookFormat::Epub => read_epub_title_on_worker(&path)
+                    .map_err(|error| {
+                        log::warn!(
+                            "rustmix-wave=reader-library-title status=fallback path={path_text} error={error}"
+                        );
+                    })
+                    .unwrap_or_default(),
+                BookFormat::Text => read_txt_title(&path).unwrap_or_default(),
+            };
+            display_title(&embedded, &fallback_title)
         };
         books.push(ReaderBook {
-            path: path.to_string_lossy().into_owned(),
+            path: path_text,
             title,
             format,
             size_bytes,
@@ -2850,13 +2890,47 @@ pub fn scan_txt_library(root: impl AsRef<Path>) -> Result<Vec<ReaderBook>, Strin
 
 /// Scan the `/RUSTMIX/BOOKS/FANFIC` subfolder without double-loading multi-MB EPUBs during directory listing.
 pub fn scan_fanfic_library(root: impl AsRef<Path>) -> Result<Vec<ReaderBook>, String> {
-    let mut works = scan_txt_library(root)?;
+    scan_fanfics(root, &[])
+}
+
+fn scan_fanfics(root: impl AsRef<Path>, known: &[ReaderBook]) -> Result<Vec<ReaderBook>, String> {
+    let mut works = scan_library(root, known)?;
     for book in &mut works {
         // Mark as a fanfic entry using lightweight default metadata during folder scan;
         // full OPF + split_000 metadata is parsed on the 64KB worker when the work is opened.
         book.ao3 = Some(EpubAo3Meta::default());
     }
     Ok(works)
+}
+
+/// Title in characters the fonts can draw, or `fallback` when nothing is left.
+fn display_title(title: &str, fallback: &str) -> String {
+    let clean = sanitize_ascii_line(title);
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+/// Read the `Title:` line that Project Gutenberg style TXT files start with.
+fn read_txt_title(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .find_map(|line| {
+            let line = line.trim_start_matches('\u{FEFF}').trim();
+            line.get(..6)
+                .filter(|label| label.eq_ignore_ascii_case("title:"))
+                .map(|_| line[6..].trim().to_string())
+        })
+        .filter(|title| !title.is_empty())
 }
 
 #[must_use]
@@ -3936,6 +4010,51 @@ mod position_tests {
         state.library_tab = ReaderLibraryTab::Files;
         state.open_library();
         assert_eq!(state.library_tab, ReaderLibraryTab::Recent);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn library_shows_real_titles_for_large_epubs_and_gutenberg_txt() {
+        let root = temp_root("titles");
+        let filler = "x".repeat(700 * 1024);
+        let epub = stored_zip(&[
+            ("filler.bin", &filler),
+            ("META-INF/container.xml", "<container><rootfiles><rootfile full-path='OEBPS/book.opf'/></rootfiles></container>"),
+            ("OEBPS/book.opf", "<package><metadata><dc:title>The Murder of Roger Ackroyd \u{2014} Poirot\u{2019}s Case</dc:title></metadata></package>"),
+        ]);
+        let title = "The Murder of Roger Ackroyd -- Poirot's Case";
+        fs::write(root.join("BOOKS/MURDER~1.EPU"), &epub).unwrap();
+        fs::write(root.join("BOOKS/FANFIC/FIC~1.EPU"), &epub).unwrap();
+        fs::write(
+            root.join("BOOKS/PRIDE~1.TXT"),
+            "The Project Gutenberg eBook\r\n\r\nTitle: Pride and Prejudice\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("BOOKS/PLAIN.TXT"), "No header here.").unwrap();
+        fs::write(root.join("BOOKS/BROKEN.EPU"), "not a zip").unwrap();
+        let mut state = reader(&root);
+        let path = state.books_root.clone();
+        state.recent = vec![ReaderLocation {
+            path: Path::new(&path)
+                .join("MURDER~1.EPU")
+                .to_string_lossy()
+                .into_owned(),
+            title: "MURDER~1".into(),
+            format: BookFormat::Epub,
+            size_bytes: 0,
+            modified_seconds: 0,
+            page_index: 0,
+            byte_offset: 0,
+            epub_chapter: None,
+        }];
+        // The second pass reuses the titles found by the first.
+        for _ in 0..2 {
+            state.refresh_library();
+            let titles: Vec<&str> = state.books.iter().map(|book| book.title.as_str()).collect();
+            assert_eq!(titles, ["BROKEN", "PLAIN", "Pride and Prejudice", title]);
+            assert_eq!(state.fanfics[0].title, title);
+            assert_eq!(state.recent[0].title, title);
+        }
         let _ = fs::remove_dir_all(root);
     }
 
