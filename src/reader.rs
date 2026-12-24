@@ -9,13 +9,14 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use crate::{
     buttons::ButtonEvent,
     epub::{
         open_epub_on_worker, read_epub_title_on_worker, EpubAo3Meta, EpubDocument, EpubTocEntry,
+        EPUB_REFLOW_TEXT_LIMIT,
     },
 };
 
@@ -73,11 +74,12 @@ pub const READER_EPUB_INDEX_YIELD_MILLIS: u64 = 1;
 pub const FANFIC_SCROLL_STEP: usize = 5;
 /// Approximate number of virtual lines visible in the portrait Fanfic viewport.
 pub const FANFIC_VIEWPORT_LINES: usize = 22;
-/// Maximum virtual scroll lines retained in RAM for continuous Fanfic scrolling (~120 KB max).
-pub const MAX_FANFIC_SCROLL_LINES: usize = 2500;
+/// Maximum virtual scroll lines in one Fanfic chapter. Prose lines are ranges
+/// into one shared buffer, so this covers the whole bounded EPUB text.
+pub const MAX_FANFIC_SCROLL_LINES: usize = 60_000;
 
 const READER_PERSISTENCE_VERSION: &str = "1";
-const READER_CACHE_VERSION: &str = "3";
+const READER_CACHE_VERSION: &str = "4";
 const READER_PREFS_VERSION: &str = "1";
 const CACHE_FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const CACHE_FNV_PRIME: u64 = 0x100000001b3;
@@ -99,7 +101,12 @@ pub enum Ao3ScrollLine {
     SectionHeader(String),
     IndentedProse(String),
     ChapterHeading(String),
-    BodyProse { text: String, paragraph_end: bool },
+    /// Byte range in `ReaderSession::fanfic_text`.
+    BodyProse {
+        start: usize,
+        end: usize,
+        paragraph_end: bool,
+    },
 }
 
 /// Reader-supported content types. TXT and bounded reflowable EPUB are active[cite: 5].
@@ -190,12 +197,11 @@ impl ReaderLocation {
         }
     }
 
+    /// Match by file, not by size or date, so a work that was updated and copied
+    /// again keeps its place. Offsets are clamped when the book opens.
     #[must_use]
     fn matches_book(&self, book: &ReaderBook) -> bool {
-        self.path == book.path
-            && self.size_bytes == book.size_bytes
-            && self.modified_seconds == book.modified_seconds
-            && self.format == book.format
+        self.path == book.path && self.format == book.format
     }
 
     #[must_use]
@@ -214,8 +220,8 @@ pub struct ReaderLibraryEntry {
 /// Reader Library tab model[cite: 5].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ReaderLibraryTab {
-    Recent,
     #[default]
+    Recent,
     Books,
     Fanfic,
     Files,
@@ -797,6 +803,8 @@ pub struct ReaderEpubChapterPages {
     pub text_offset: u64,
     pub text_end_offset: u64,
     pub page_offsets: Vec<u64>,
+    /// False while only the chapter start is known.
+    pub indexed: bool,
 }
 
 /// Active Reader session[cite: 5].
@@ -816,7 +824,16 @@ pub struct ReaderSession {
     pub is_fanfic: bool,
     pub scroll_line: usize,
     pub ao3_scroll_lines: Vec<Ao3ScrollLine>,
+    pub fanfic_text: String,
     pub current_chapter_idx: usize,
+}
+
+/// Where to land inside a newly loaded EPUB chapter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChapterPosition {
+    FirstPage,
+    LastPage,
+    Offset(u64),
 }
 
 impl ReaderSession {
@@ -912,7 +929,24 @@ impl ReaderSession {
         if source_size == 0 {
             return 100;
         }
+        let read_through = self
+            .current_cached_page()
+            .map(|page| page.next_byte_offset)
+            .or_else(|| self.page_offsets.get(self.current_page).copied())
+            .unwrap_or(0);
+        ((read_through.saturating_mul(100) / source_size).min(100)) as u8
+    }
+
+    /// Share of the source with known page anchors, for diagnostics.
+    #[must_use]
+    pub fn indexed_percent(&self) -> u8 {
+        let source_size = self.source_size_bytes().max(1);
         ((self.indexed_through.saturating_mul(100) / source_size).min(100)) as u8
+    }
+
+    #[must_use]
+    pub fn fanfic_line_text(&self, start: usize, end: usize) -> &str {
+        self.fanfic_text.get(start..end).unwrap_or("")
     }
 
     #[must_use]
@@ -987,6 +1021,9 @@ impl ReaderSession {
                     || (offset == chapter.text_end_offset
                         && chapter.text_end_offset == self.source_size_bytes()))
         })?;
+        if !chapter.indexed {
+            return None;
+        }
         let page_number = chapter
             .page_offsets
             .partition_point(|anchor| *anchor <= offset)
@@ -1086,6 +1123,8 @@ impl ReaderSession {
         if target < self.page_offsets.len() {
             self.current_page = target;
             self.ensure_page_cached(target)?;
+        } else if self.epub_document.is_some() {
+            self.load_adjacent_epub_chapter(true)?;
         }
         Ok(())
     }
@@ -1094,8 +1133,93 @@ impl ReaderSession {
         if self.current_page > 0 {
             self.current_page -= 1;
             self.ensure_page_cached(self.current_page)?;
+        } else if self.epub_document.is_some() {
+            self.load_adjacent_epub_chapter(false)?;
+        } else {
+            self.prepend_previous_txt_page()?;
         }
         Ok(())
+    }
+
+    /// Move to the nearest readable chapter, or stay put at either end.
+    fn load_adjacent_epub_chapter(&mut self, forward: bool) -> Result<(), String> {
+        let current = self.current_chapter_idx;
+        let readable = |index: &usize| {
+            let chapter = &self.epub_chapter_pages[*index];
+            chapter.text_end_offset > chapter.text_offset
+        };
+        let (target, position) = if forward {
+            (
+                (current + 1..self.epub_chapter_pages.len()).find(readable),
+                ChapterPosition::FirstPage,
+            )
+        } else {
+            ((0..current).rev().find(readable), ChapterPosition::LastPage)
+        };
+        target.map_or(Ok(()), |index| self.load_epub_chapter(index, position))
+    }
+
+    /// Paginate one EPUB chapter and make it the active page list.
+    fn load_epub_chapter(
+        &mut self,
+        chapter_index: usize,
+        position: ChapterPosition,
+    ) -> Result<(), String> {
+        let document = self
+            .epub_document
+            .as_ref()
+            .ok_or_else(|| "EPUB document is unavailable".to_string())?;
+        let chapter = self
+            .epub_chapter_pages
+            .get(chapter_index)
+            .ok_or_else(|| "EPUB chapter is unavailable".to_string())?;
+        let page_offsets = if chapter.indexed {
+            chapter.page_offsets.clone()
+        } else {
+            index_epub_chapter(document, self.layout, chapter)?
+        };
+        let target = match position {
+            ChapterPosition::FirstPage => 0,
+            ChapterPosition::LastPage => page_offsets.len() - 1,
+            ChapterPosition::Offset(offset) => page_offsets
+                .partition_point(|anchor| *anchor <= offset)
+                .saturating_sub(1),
+        };
+        let page = read_epub_page(document, self.layout, page_offsets[target], target)?;
+        let chapter = &mut self.epub_chapter_pages[chapter_index];
+        chapter.page_offsets = page_offsets.clone();
+        chapter.indexed = true;
+        self.current_chapter_idx = chapter_index;
+        self.page_number_base = 0;
+        self.page_offsets = page_offsets;
+        self.current_page = target;
+        self.indexed_through = self.source_size_bytes();
+        self.index_complete = true;
+        self.cache = vec![page];
+        Ok(())
+    }
+
+    /// A TXT session can start at a saved offset with nothing indexed before
+    /// it. Find the page that ends there so the reader can still go back.
+    fn prepend_previous_txt_page(&mut self) -> Result<(), String> {
+        let Some(offset) = self
+            .page_offsets
+            .first()
+            .copied()
+            .filter(|value| *value > 0)
+        else {
+            return Ok(());
+        };
+        let previous = previous_txt_page_offset(&self.book, self.encoding, self.layout, offset)?;
+        self.page_offsets.insert(0, previous);
+        self.page_number_base = if previous == 0 {
+            0
+        } else {
+            self.page_number_base.saturating_sub(1)
+        };
+        self.current_page = 0;
+        self.cache.clear();
+        self.ensure_page_cached(0)
     }
 
     #[must_use]
@@ -1103,17 +1227,24 @@ impl ReaderSession {
         if self.book.format != BookFormat::Text || self.is_fanfic {
             return None;
         }
+        // Keep the indexed range consistent when a long book exceeds the limit,
+        // otherwise reopening it would skip the pages in between.
+        let overflow = self.page_offsets.get(READER_CACHE_OFFSET_LIMIT).copied();
         Some(ReaderAnchorCache {
             fingerprint: book_fingerprint(&self.book, self.layout),
             base_page: self.page_number_base,
-            offsets: self.page_offsets.clone(),
-            indexed_through: self.indexed_through,
-            complete: self.index_complete,
+            offsets: self
+                .page_offsets
+                .iter()
+                .take(READER_CACHE_OFFSET_LIMIT)
+                .copied()
+                .collect(),
+            indexed_through: overflow.unwrap_or(self.indexed_through),
+            complete: self.index_complete && overflow.is_none(),
         })
     }
 
-    /// Builds `ao3_scroll_lines` for ONLY the active chapter (`self.current_chapter_idx`),
-    /// keeping RAM usage under ~15 KB regardless of how many chapters the EPUB has.
+    /// Builds `ao3_scroll_lines` for ONLY the active chapter (`self.current_chapter_idx`).
     pub fn load_fanfic_chapter(&mut self, chapter_idx: usize, scroll_to_bottom: bool) {
         let Some(doc) = self.epub_document.as_ref() else {
             return;
@@ -1129,17 +1260,16 @@ impl ReaderSession {
         let end = (ch.text_end_offset as usize).min(doc.text.len()).max(start);
         let chapter_slice = &doc.text[start..end];
 
-        let story_lines = wrap_story_paragraphs(chapter_slice, FANFIC_CHARS_PER_LINE);
         let is_first_chapter = idx == 0;
         let is_last_chapter = idx + 1 == doc.chapters.len();
 
-        self.ao3_scroll_lines = build_ao3_chapter_scroll_stream(
+        (self.ao3_scroll_lines, self.fanfic_text) = build_ao3_chapter_scroll_stream(
             &self.book.title,
             &doc.ao3,
             &ch.label,
             ch.number,
             doc.chapters.len(),
-            &story_lines,
+            chapter_slice,
             is_first_chapter,
             is_last_chapter,
         );
@@ -1154,6 +1284,18 @@ impl ReaderSession {
         }
         // Keep bookmark/resume byte_offset synced to the start of the active chapter
         self.current_page = idx.min(self.page_offsets.len().saturating_sub(1));
+    }
+
+    /// Restore a saved Fanfic line. Fanfic wrapping does not depend on preferences.
+    fn restore_fanfic_line(&mut self, saved: &ReaderLocation) {
+        let total = self.ao3_scroll_lines.len();
+        let line = saved
+            .epub_chapter
+            .as_ref()
+            .map_or(saved.page_index, |chapter| {
+                chapter.page_number.saturating_sub(1)
+            });
+        self.scroll_line = line.min(total.saturating_sub(FANFIC_VIEWPORT_LINES));
     }
 }
 
@@ -1415,6 +1557,16 @@ impl ReaderUiState {
         self.library_selected = 0;
     }
 
+    /// Enter the Library on Recent, or on Books while nothing has been read yet.
+    pub fn open_library(&mut self) {
+        self.refresh_library();
+        self.library_tab = if self.recent.is_empty() {
+            ReaderLibraryTab::Books
+        } else {
+            ReaderLibraryTab::Recent
+        };
+    }
+
     #[must_use]
     pub fn can_continue(&self) -> bool {
         self.session.is_some() || self.resume.is_some() || !self.recent.is_empty()
@@ -1547,8 +1699,17 @@ impl ReaderUiState {
         true
     }
 
-    fn request_open_book(&mut self, book: ReaderBook, resume: Option<ReaderLocation>) {
+    fn request_open_book(&mut self, mut book: ReaderBook, resume: Option<ReaderLocation>) {
         self.release_active_session_for_open();
+        // Saved records can describe an older copy of the file.
+        if let Ok(metadata) = fs::metadata(&book.path) {
+            book.size_bytes = metadata.len();
+            book.modified_seconds = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_secs());
+        }
         self.loading = Some(PendingReaderOpen {
             book,
             stage: ReaderLoadingStage::OpeningFile,
@@ -1907,24 +2068,9 @@ impl ReaderUiState {
             self.persist_current_session_best_effort();
             return true;
         }
-        let page = {
-            let Some(document) = session.epub_document.as_ref() else {
-                return false;
-            };
-            read_epub_page(document, session.layout, entry.text_offset, 0)
-                .map(|page| (page, document.text_size_bytes()))
-        };
-        session.page_number_base = 0;
-        session.current_page = 0;
-        session.page_offsets = vec![entry.text_offset];
-        session.indexed_through = entry.text_offset;
-        session.index_complete = false;
-        session.cache.clear();
-        match page {
-            Ok((page, source_size)) => {
-                session.indexed_through = page.next_byte_offset;
-                session.index_complete = session.indexed_through >= source_size;
-                session.push_cached_page(page);
+        let chapter = chapter_index_for_offset(&session.epub_chapter_pages, entry.text_offset);
+        match session.load_epub_chapter(chapter, ChapterPosition::Offset(entry.text_offset)) {
+            Ok(()) => {
                 self.last_message = Some(format!("TOC: {}", entry.label));
                 self.persist_current_session_best_effort();
                 true
@@ -2194,28 +2340,35 @@ impl ReaderUiState {
         encoding: TextEncoding,
         requested: Option<&ReaderLocation>,
     ) -> Result<ReaderSession, String> {
-        let cached = match load_anchor_cache(
-            &self.cache_path_for(book, self.preferences.layout()),
-            book,
-            self.preferences.layout(),
-        ) {
+        let layout = self.preferences.layout();
+        let requested = requested.filter(|location| location.matches_book(book));
+        if book.path.contains("FANFIC") || book.ao3.is_some() {
+            return open_txt_fanfic_session(book, encoding, layout, requested);
+        }
+        let cached = match load_anchor_cache(&self.cache_path_for(book, layout), book, layout) {
             Ok(value) => value,
             Err(error) => {
                 self.persistence_warning = Some(format!("TXT cache ignored: {error}"));
                 None
             }
         };
+        // Page numbers change with the layout, so resume by byte offset.
+        let requested_offset = requested.map_or(0, |location| {
+            location.byte_offset.min(book.size_bytes.saturating_sub(1))
+        });
+        let cached = cached.filter(|cache| {
+            cache.offsets[0] <= requested_offset
+                && (cache.complete || requested_offset <= cache.indexed_through)
+        });
         let (page_number_base, page_offsets, current_page, indexed_through, index_complete) =
-            if let Some(cache) = cached {
-                let selected = requested
-                    .filter(|location| location.matches_book(book))
-                    .and_then(|location| {
-                        location
-                            .page_index
-                            .checked_sub(cache.base_page)
-                            .filter(|index| *index < cache.offsets.len())
-                    })
-                    .unwrap_or(0);
+            if let Some(mut cache) = cached {
+                if requested_offset == cache.indexed_through && !cache.complete {
+                    cache.offsets.push(requested_offset);
+                }
+                let selected = cache
+                    .offsets
+                    .partition_point(|anchor| *anchor <= requested_offset)
+                    .saturating_sub(1);
                 (
                     cache.base_page,
                     cache.offsets,
@@ -2223,51 +2376,17 @@ impl ReaderUiState {
                     cache.indexed_through,
                     cache.complete,
                 )
-            } else if let Some(location) = requested.filter(|location| location.matches_book(book))
-            {
-                (
-                    location.page_index,
-                    vec![location.byte_offset.min(book.size_bytes)],
-                    0,
-                    location.byte_offset.min(book.size_bytes),
-                    false,
-                )
             } else {
-                (0, vec![0], 0, 0, false)
+                let base = requested
+                    .filter(|_| requested_offset > 0)
+                    .map_or(0, |location| location.page_index);
+                (base, vec![requested_offset], 0, requested_offset, false)
             };
-        let offset = page_offsets.get(current_page).copied().unwrap_or(0);
+        let offset = page_offsets[current_page];
         let absolute_page = page_number_base.saturating_add(current_page);
-        let layout = self.preferences.layout();
         let page = read_txt_page(book, encoding, layout, offset, absolute_page)?;
         let indexed_through = indexed_through.max(page.next_byte_offset);
         let index_complete = index_complete || indexed_through >= book.size_bytes;
-
-        let is_fanfic = book.path.contains("FANFIC") || book.ao3.is_some();
-        let ao3_scroll_lines = if is_fanfic {
-            let raw = fs::read_to_string(&book.path).unwrap_or_default();
-            let story_lines = wrap_story_paragraphs(&raw, FANFIC_CHARS_PER_LINE);
-            let meta = book.ao3.clone().unwrap_or_default();
-            // A TXT work has no chapters: render it as chapter 1 of 1 so the
-            // header, meta box and closing notes all appear.
-            build_ao3_chapter_scroll_stream(&book.title, &meta, "", 1, 1, &story_lines, true, true)
-        } else {
-            Vec::new()
-        };
-        let scroll_line = if is_fanfic {
-            let max_scroll = ao3_scroll_lines.len().saturating_sub(FANFIC_VIEWPORT_LINES);
-            requested
-                .filter(|location| location.matches_book(book))
-                .map_or(0, |location| {
-                    let saved_line = location
-                        .epub_chapter
-                        .as_ref()
-                        .map(|ch| ch.page_number.saturating_sub(1))
-                        .unwrap_or(location.page_index);
-                    saved_line.min(max_scroll)
-                })
-        } else {
-            0
-        };
 
         Ok(ReaderSession {
             book: book.clone(),
@@ -2281,9 +2400,10 @@ impl ReaderUiState {
             index_complete,
             cache: vec![page],
             epub_chapter_pages: Vec::new(),
-            is_fanfic,
-            scroll_line,
-            ao3_scroll_lines,
+            is_fanfic: false,
+            scroll_line: 0,
+            ao3_scroll_lines: Vec::new(),
+            fanfic_text: String::new(),
             current_chapter_idx: 0,
         })
     }
@@ -2296,69 +2416,62 @@ impl ReaderUiState {
     ) -> Result<ReaderSession, String> {
         let source_size = document.text_size_bytes();
         let layout = self.preferences.layout();
-        let epub_chapter_pages = index_epub_chapter_pages(&document, layout)?;
-        let page_offsets: Vec<u64> = epub_chapter_pages
-            .iter()
-            .map(|chapter| chapter.text_offset)
-            .collect();
-        if page_offsets.is_empty() {
+        let epub_chapter_pages = epub_chapter_starts(&document);
+        if epub_chapter_pages.is_empty() {
             return Err("EPUB contains no readable chapters".into());
         }
+        let requested = requested.filter(|location| location.matches_book(book));
+        let requested_offset =
+            requested.map_or(0, |location| location.byte_offset.min(source_size));
 
-        // Resume at the top of the chapter containing the saved byte offset.
-        let requested_offset = requested
-            .filter(|location| location.matches_book(book))
-            .map_or(0, |location| location.byte_offset.min(source_size));
-        let current_page = page_offsets
-            .partition_point(|anchor| *anchor <= requested_offset)
-            .saturating_sub(1);
-
-        let offset = page_offsets[current_page];
-        let page = read_epub_page(&document, layout, offset, current_page)?;
         let mut session_book = book.clone();
         if !document.title.trim().is_empty() {
             session_book.title = document.title.clone();
         }
-        session_book.ao3 = Some(document.ao3.clone());
         let is_fanfic = session_book.path.contains("FANFIC") || book.ao3.is_some();
+        // Only for Fanfic: a layout rebuild reopens this record, and AO3 data on
+        // an ordinary book would turn it into a Fanfic session.
+        if is_fanfic {
+            session_book.ao3 = Some(document.ao3.clone());
+        }
+        let by_offset = chapter_index_for_offset(&epub_chapter_pages, requested_offset);
 
         let mut session = ReaderSession {
             book: session_book,
             encoding: TextEncoding::Utf8,
             epub_document: Some(document),
             layout,
-            current_page,
+            current_page: 0,
             page_number_base: 0,
-            page_offsets,
+            // Fanfic keeps one anchor per chapter; books load real pages below.
+            page_offsets: epub_chapter_pages
+                .iter()
+                .map(|chapter| chapter.text_offset)
+                .collect(),
             indexed_through: source_size,
-            index_complete: false,
-            cache: vec![page],
+            index_complete: true,
+            cache: Vec::new(),
             epub_chapter_pages,
             is_fanfic,
             scroll_line: 0,
             ao3_scroll_lines: Vec::new(),
-            current_chapter_idx: current_page,
+            fanfic_text: String::new(),
+            current_chapter_idx: 0,
         };
         if is_fanfic {
-            session.load_fanfic_chapter(current_page, false);
-            if let Some(saved) = requested.filter(|location| location.matches_book(book)) {
-                let max_scroll = session
-                    .ao3_scroll_lines
-                    .len()
-                    .saturating_sub(FANFIC_VIEWPORT_LINES);
-                let saved_line = saved
-                    .epub_chapter
-                    .as_ref()
-                    .map(|ch| ch.page_number.saturating_sub(1))
-                    .unwrap_or_else(|| {
-                        if saved.byte_offset >= offset {
-                            (saved.byte_offset - offset) as usize
-                        } else {
-                            saved.page_index
-                        }
-                    });
-                session.scroll_line = saved_line.min(max_scroll);
+            // The saved offset is chapter start plus line, which can run past a
+            // very short chapter, so prefer the saved chapter number.
+            let chapter = requested
+                .and_then(|location| location.epub_chapter.as_ref())
+                .map(|saved| saved.chapter_number.saturating_sub(1))
+                .filter(|index| *index < session.epub_chapter_pages.len())
+                .unwrap_or(by_offset);
+            session.load_fanfic_chapter(chapter, false);
+            if let Some(saved) = requested {
+                session.restore_fanfic_line(saved);
             }
+        } else {
+            session.load_epub_chapter(by_offset, ChapterPosition::Offset(requested_offset))?;
         }
         Ok(session)
     }
@@ -2456,41 +2569,105 @@ impl ReaderUiState {
     }
 }
 
-/// Word-wraps multi-paragraph story prose directly from `&str` without allocating
-/// 16-byte `(char, u64)` offset tuples.
-fn wrap_story_paragraphs(raw_text: &str, max_chars: usize) -> Vec<ReaderPageLine> {
-    let mut out = Vec::new();
-    for raw_line in raw_text.lines() {
-        if out.len() >= MAX_FANFIC_SCROLL_LINES {
-            break;
+/// Open a TXT fanfic as one continuous chapter.
+fn open_txt_fanfic_session(
+    book: &ReaderBook,
+    encoding: TextEncoding,
+    layout: ReaderLayout,
+    requested: Option<&ReaderLocation>,
+) -> Result<ReaderSession, String> {
+    let mut bytes = Vec::new();
+    File::open(&book.path)
+        .and_then(|file| {
+            file.take(EPUB_REFLOW_TEXT_LIMIT as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| format!("Open failed: {error}"))?;
+    let raw: String = match encoding {
+        TextEncoding::Windows1252 => bytes
+            .iter()
+            .map(|byte| decode_windows_1252(*byte))
+            .collect(),
+        TextEncoding::Utf8 | TextEncoding::Utf8Bom => String::from_utf8_lossy(&bytes).into_owned(),
+    };
+    drop(bytes);
+    let meta = book.ao3.clone().unwrap_or_default();
+    // A TXT work has no chapters: render it as chapter 1 of 1 so the
+    // header, meta box and closing notes all appear.
+    let (ao3_scroll_lines, fanfic_text) =
+        build_ao3_chapter_scroll_stream(&book.title, &meta, "", 1, 1, &raw, true, true);
+    let mut session = ReaderSession {
+        book: book.clone(),
+        encoding,
+        epub_document: None,
+        layout,
+        current_page: 0,
+        page_number_base: 0,
+        page_offsets: vec![0],
+        indexed_through: book.size_bytes,
+        index_complete: true,
+        cache: Vec::new(),
+        epub_chapter_pages: Vec::new(),
+        is_fanfic: true,
+        scroll_line: 0,
+        ao3_scroll_lines,
+        fanfic_text,
+        current_chapter_idx: 0,
+    };
+    if let Some(saved) = requested {
+        session.restore_fanfic_line(saved);
+    }
+    Ok(session)
+}
+
+/// Word-wrap story prose into `text`, adding one line range per wrapped line.
+fn push_prose(lines: &mut Vec<Ao3ScrollLine>, text: &mut String, raw: &str, max_chars: usize) {
+    for raw_line in raw.lines() {
+        if lines.len() >= MAX_FANFIC_SCROLL_LINES {
+            return;
         }
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if !out
-                .last()
-                .is_some_and(|l: &ReaderPageLine| l.text.is_empty())
-            {
-                out.push(ReaderPageLine {
-                    text: String::new(),
-                    paragraph_end: true,
-                });
+        if raw_line.trim().is_empty() {
+            if lines.last() != Some(&Ao3ScrollLine::Blank) {
+                lines.push(Ao3ScrollLine::Blank);
             }
             continue;
         }
-        let cleaned = sanitize_ascii_line(trimmed);
-        let wrapped = wrap_plain_str(&cleaned, max_chars);
-        let len = wrapped.len();
-        for (idx, w_line) in wrapped.into_iter().enumerate() {
-            out.push(ReaderPageLine {
-                text: w_line,
-                paragraph_end: idx + 1 == len,
-            });
-            if out.len() >= MAX_FANFIC_SCROLL_LINES {
-                break;
+        // Sanitized text is ASCII, so byte and character counts agree.
+        let cleaned = sanitize_ascii_line(raw_line);
+        let mut start = text.len();
+        for word in cleaned.split_ascii_whitespace() {
+            let mut word = word;
+            loop {
+                let used = text.len() - start;
+                if used > 0 && used + 1 + word.len() > max_chars {
+                    lines.push(Ao3ScrollLine::BodyProse {
+                        start,
+                        end: text.len(),
+                        paragraph_end: false,
+                    });
+                    start = text.len();
+                    continue;
+                }
+                if used > 0 {
+                    text.push(' ');
+                }
+                // Only words longer than a whole line are split.
+                let (head, tail) = word.split_at(word.len().min(max_chars));
+                text.push_str(head);
+                if tail.is_empty() {
+                    break;
+                }
+                word = tail;
             }
         }
+        if text.len() > start {
+            lines.push(Ao3ScrollLine::BodyProse {
+                start,
+                end: text.len(),
+                paragraph_end: true,
+            });
+        }
     }
-    out
 }
 
 /// Lightweight inline normalizer for smart quotes and dashes without Vec<(char, u64)> allocation.
@@ -2525,12 +2702,13 @@ fn build_ao3_chapter_scroll_stream(
     chapter_label: &str,
     chapter_num: usize,
     total_chapters: usize,
-    pages_lines: &[ReaderPageLine],
+    chapter_text: &str,
     is_first_chapter: bool,
     is_last_chapter: bool,
-) -> Vec<Ao3ScrollLine> {
+) -> (Vec<Ao3ScrollLine>, String) {
     use Ao3ScrollLine::*;
     let mut s = Vec::new();
+    let mut text = String::with_capacity(chapter_text.len());
 
     // 1. AO3 Header & Action Bar (Shown at the top of every chapter)
     s.push(TopBanner);
@@ -2563,12 +2741,7 @@ fn build_ao3_chapter_scroll_stream(
     // 4. Summary (Shown on Chapter 1 before the chapter heading)
     if is_first_chapter && !meta.summary.is_empty() {
         s.push(SectionHeader("Summary:".into()));
-        for line in wrap_plain_str(&meta.summary, FANFIC_CHARS_PER_LINE) {
-            s.push(BodyProse {
-                text: line,
-                paragraph_end: false,
-            });
-        }
+        push_prose(&mut s, &mut text, &meta.summary, FANFIC_CHARS_PER_LINE);
         s.push(Blank);
     }
 
@@ -2580,16 +2753,7 @@ fn build_ao3_chapter_scroll_stream(
     };
     s.push(ChapterHeading(heading));
     s.push(Blank);
-    for line in pages_lines {
-        if line.text.is_empty() {
-            s.push(Blank);
-        } else {
-            s.push(BodyProse {
-                text: line.text.clone(),
-                paragraph_end: line.paragraph_end,
-            });
-        }
-    }
+    push_prose(&mut s, &mut text, chapter_text, FANFIC_CHARS_PER_LINE);
 
     // 6. Notes: Placed at the bottom of the final chapter (or a next-chapter prompt on earlier chapters)
     s.push(Blank);
@@ -2600,12 +2764,7 @@ fn build_ao3_chapter_scroll_stream(
         } else {
             meta.notes.as_str()
         };
-        for line in wrap_plain_str(notes_content, FANFIC_CHARS_PER_LINE) {
-            s.push(BodyProse {
-                text: line,
-                paragraph_end: true,
-            });
-        }
+        push_prose(&mut s, &mut text, notes_content, FANFIC_CHARS_PER_LINE);
     } else {
         s.push(SectionHeader(format!(
             "--- End of Chapter {chapter_num} (Press DOWN for Chapter {}) ---",
@@ -2614,7 +2773,7 @@ fn build_ao3_chapter_scroll_stream(
     }
     s.push(Blank);
 
-    s
+    (s, text)
 }
 
 fn wrap_plain_str(input: &str, max_chars: usize) -> Vec<String> {
@@ -2746,25 +2905,56 @@ fn read_reader_page(
     }
 }
 
-fn index_epub_chapter_pages(
-    document: &EpubDocument,
-    _layout: ReaderLayout,
-) -> Result<Vec<ReaderEpubChapterPages>, String> {
-    let mut indexed = Vec::new();
-    for chapter in &document.chapters {
-        // Index only the chapter start anchor initially; pages within the chapter are paginated lazily
-        indexed.push(ReaderEpubChapterPages {
+fn epub_chapter_starts(document: &EpubDocument) -> Vec<ReaderEpubChapterPages> {
+    document
+        .chapters
+        .iter()
+        .map(|chapter| ReaderEpubChapterPages {
             chapter_number: chapter.number,
             text_offset: chapter.text_offset,
             text_end_offset: chapter.text_end_offset,
             page_offsets: vec![chapter.text_offset],
-        });
+            indexed: false,
+        })
+        .collect()
+}
+
+fn chapter_index_for_offset(chapters: &[ReaderEpubChapterPages], offset: u64) -> usize {
+    chapters
+        .partition_point(|chapter| chapter.text_offset <= offset)
+        .saturating_sub(1)
+}
+
+/// Find every page start in one chapter, pausing so the idle task can run.
+fn index_epub_chapter(
+    document: &EpubDocument,
+    layout: ReaderLayout,
+    chapter: &ReaderEpubChapterPages,
+) -> Result<Vec<u64>, String> {
+    let mut page_offsets = vec![chapter.text_offset];
+    let mut offset = chapter.text_offset;
+    while offset < chapter.text_end_offset {
+        let page = read_epub_page_until(document, layout, offset, 0, chapter.text_end_offset)?;
+        if page.next_byte_offset <= offset {
+            return Err(format!(
+                "EPUB chapter {} pagination did not advance",
+                chapter.chapter_number
+            ));
+        }
+        offset = page.next_byte_offset;
+        if offset < chapter.text_end_offset {
+            page_offsets.push(offset);
+        }
+        if page_offsets.len() % READER_EPUB_INDEX_YIELD_EVERY_PAGES == 0 {
+            std::thread::sleep(Duration::from_millis(READER_EPUB_INDEX_YIELD_MILLIS));
+        }
     }
     log::info!(
-        "rustmix-wave=epub-chapter-index status=lazy-initialized chapters={}",
-        indexed.len()
+        "rustmix-wave=epub-chapter-index status=completed chapter={} pages={}",
+        chapter.chapter_number,
+        page_offsets.len()
     );
-    Ok(indexed)
+    Ok(page_offsets)
 }
 
 fn read_epub_page(
@@ -2794,15 +2984,20 @@ fn read_epub_page_until(
     let bounded_end = usize::try_from(text_end_offset)
         .map_err(|_| "EPUB chapter end exceeds platform range".to_string())?
         .min(document.text.len());
-    let end = start
-        .saturating_add(READER_PAGE_READ_BYTES)
-        .min(bounded_end);
     let bytes = document.text.as_bytes();
     let start = next_utf8_boundary(bytes, start);
-    let end = previous_utf8_boundary(bytes, end).max(start);
-    let decoded = decode_with_offsets(&bytes[start..end], TextEncoding::Utf8, start as u64);
-    let normalized = normalize_decoded(&decoded);
-    let (lines, consumed) = paginate_decoded(&normalized, layout);
+    // Decode little more than one page; widen only if that did not fill it.
+    let mut window = layout.chars_per_line * layout.lines_per_page * 3 / 2 + 256;
+    let (lines, consumed) = loop {
+        let end = start.saturating_add(window).min(bounded_end);
+        let end = previous_utf8_boundary(bytes, end).max(start);
+        let decoded = decode_with_offsets(&bytes[start..end], TextEncoding::Utf8, start as u64);
+        let (lines, consumed) = paginate_decoded(&normalize_decoded(&decoded), layout);
+        if lines.len() >= layout.lines_per_page || end >= bounded_end {
+            break (lines, consumed);
+        }
+        window = window.saturating_mul(2);
+    };
     let next_byte_offset = consumed.max(start as u64).min(text_end_offset);
     Ok(ReaderCachedPage {
         page_index,
@@ -2864,16 +3059,31 @@ fn decode_with_offsets(bytes: &[u8], encoding: TextEncoding, base: u64) -> Vec<(
             .map(|(index, byte)| (decode_windows_1252(*byte), base + index as u64 + 1))
             .collect(),
         TextEncoding::Utf8 | TextEncoding::Utf8Bom => {
-            let valid = match std::str::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or(""),
-            };
-            valid
-                .char_indices()
-                .map(|(index, character)| {
-                    (character, base + index as u64 + character.len_utf8() as u64)
-                })
-                .collect()
+            let mut decoded = Vec::with_capacity(bytes.len());
+            let mut start = 0;
+            while start < bytes.len() {
+                let (valid, invalid) = match std::str::from_utf8(&bytes[start..]) {
+                    Ok(_) => (bytes.len() - start, Some(0)),
+                    Err(error) => (error.valid_up_to(), error.error_len()),
+                };
+                let text = std::str::from_utf8(&bytes[start..start + valid]).unwrap_or("");
+                decoded.extend(text.char_indices().map(|(index, character)| {
+                    let next = start + index + character.len_utf8();
+                    (character, base + next as u64)
+                }));
+                start += valid;
+                match invalid {
+                    // A character cut off by the read window belongs to the next page.
+                    None => break,
+                    // Skip a damaged byte instead of ending the book there.
+                    Some(length) if length > 0 => {
+                        start += length;
+                        decoded.push(('\u{FFFD}', base + start as u64));
+                    }
+                    Some(_) => {}
+                }
+            }
+            decoded
         }
     }
 }
@@ -2937,53 +3147,149 @@ fn is_word_character(character: char) -> bool {
 }
 
 fn paginate_decoded(decoded: &[(char, u64)], layout: ReaderLayout) -> (Vec<ReaderPageLine>, u64) {
-    let mut lines = Vec::new();
+    let wrapped = wrap_decoded(decoded, layout.chars_per_line, layout.lines_per_page);
+    let consumed = wrapped.last().map_or(0, |(_, end)| *end);
+    (
+        wrapped.into_iter().map(|(line, _)| line).collect(),
+        consumed,
+    )
+}
+
+/// Wrap at word boundaries, returning each line with the offset that follows it.
+/// Only a word longer than a whole line is split.
+fn wrap_decoded(
+    decoded: &[(char, u64)],
+    max_chars: usize,
+    max_lines: usize,
+) -> Vec<(ReaderPageLine, u64)> {
+    let mut lines: Vec<(ReaderPageLine, u64)> = Vec::new();
     let mut line = String::new();
+    let mut count = 0_usize;
+    // Byte position of the last space in `line`, and the offset just after it.
+    let mut last_space: Option<(usize, u64)> = None;
     let mut consumed = decoded
         .first()
         .map_or(0, |(_, offset)| offset.saturating_sub(1));
     for (character, next_offset) in decoded.iter().copied() {
-        let character = match character {
-            '\r' => continue,
-            '\n' => {
-                lines.push(ReaderPageLine {
-                    text: core::mem::take(&mut line),
-                    paragraph_end: true,
-                });
-                consumed = next_offset;
-                if lines.len() >= layout.lines_per_page {
-                    break;
-                }
-                continue;
-            }
-            value if value.is_control() => ' ',
-            value => value,
-        };
-        if line.chars().count() >= layout.chars_per_line {
-            lines.push(ReaderPageLine {
-                text: core::mem::take(&mut line),
-                paragraph_end: false,
-            });
-            if lines.len() >= layout.lines_per_page {
-                break;
-            }
+        if character == '\r' {
+            continue;
         }
-        if character.is_whitespace() {
-            if !line.is_empty() && !line.ends_with(' ') {
+        if character == '\n' {
+            let text = core::mem::take(&mut line);
+            lines.push((
+                ReaderPageLine {
+                    text,
+                    paragraph_end: true,
+                },
+                next_offset,
+            ));
+            count = 0;
+            last_space = None;
+        } else if character.is_whitespace() || character.is_control() {
+            if line.is_empty() || line.ends_with(' ') {
+                // Leading and repeated spaces are dropped.
+            } else if count >= max_chars {
+                lines.push((
+                    ReaderPageLine {
+                        text: core::mem::take(&mut line),
+                        paragraph_end: false,
+                    },
+                    next_offset,
+                ));
+                count = 0;
+                last_space = None;
+            } else {
+                last_space = Some((line.len(), next_offset));
                 line.push(' ');
+                count += 1;
             }
         } else {
+            if count >= max_chars {
+                let (rest, end) = match last_space.take() {
+                    Some((space, end)) => {
+                        let rest = line.split_off(space + 1);
+                        line.truncate(space);
+                        (rest, end)
+                    }
+                    None => (String::new(), consumed),
+                };
+                lines.push((
+                    ReaderPageLine {
+                        text: core::mem::replace(&mut line, rest),
+                        paragraph_end: false,
+                    },
+                    end,
+                ));
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+                count = line.chars().count();
+            }
             line.push(character);
+            count += 1;
         }
         consumed = next_offset;
+        if lines.len() >= max_lines {
+            return lines;
+        }
     }
-    if lines.len() < layout.lines_per_page && (!line.is_empty() || lines.is_empty()) {
-        lines.push(ReaderPageLine {
-            text: line,
-            paragraph_end: true,
-        });
+    if !line.is_empty() || lines.is_empty() {
+        lines.push((
+            ReaderPageLine {
+                text: line,
+                paragraph_end: true,
+            },
+            consumed,
+        ));
+    } else if let Some(last) = lines.last_mut() {
+        last.1 = consumed;
     }
-    (lines, consumed)
+    lines
+}
+
+/// Find where the page ending at `offset` starts, by wrapping the text before it.
+fn previous_txt_page_offset(
+    book: &ReaderBook,
+    encoding: TextEncoding,
+    layout: ReaderLayout,
+    offset: u64,
+) -> Result<u64, String> {
+    let window = (layout.chars_per_line * layout.lines_per_page * 6 + 512) as u64;
+    let start = offset.saturating_sub(window);
+    let mut file = File::open(&book.path).map_err(|error| format!("Open failed: {error}"))?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| format!("Seek failed: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(offset - start)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Read failed: {error}"))?;
+    // Begin at a paragraph, or failing that a word, so lines wrap as they do
+    // when reading forward.
+    let skip = if start == 0 {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else {
+            0
+        }
+    } else {
+        let half = &bytes[..bytes.len() / 2];
+        half.iter()
+            .position(|byte| *byte == b'\n')
+            .or_else(|| half.iter().position(|byte| *byte == b' '))
+            .map_or_else(|| next_utf8_boundary(&bytes, 1), |index| index + 1)
+    };
+    let base = start + skip as u64;
+    let decoded = decode_with_offsets(&bytes[skip..], encoding, base);
+    let lines = wrap_decoded(
+        &normalize_decoded(&decoded),
+        layout.chars_per_line,
+        usize::MAX,
+    );
+    let first = lines.len().saturating_sub(layout.lines_per_page);
+    if first == 0 {
+        return Ok(if start == 0 { 0 } else { base });
+    }
+    Ok(lines[first - 1].1.min(offset - 1))
 }
 
 fn decode_windows_1252(byte: u8) -> char {
@@ -3463,7 +3769,7 @@ fn split_escaped_tabs(value: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod ao3_stream_tests {
-    use super::{build_ao3_chapter_scroll_stream, Ao3ScrollLine, ReaderPageLine};
+    use super::{build_ao3_chapter_scroll_stream, Ao3ScrollLine};
     use crate::epub::EpubAo3Meta;
 
     #[test]
@@ -3476,28 +3782,25 @@ mod ao3_stream_tests {
             summary: "Work summary text.".into(),
             ..EpubAo3Meta::default()
         };
-        let prose = vec![ReaderPageLine {
-            text: "Chapter body line.".into(),
-            paragraph_end: true,
-        }];
+        let prose = "Chapter body line.";
 
-        let ch1 = build_ao3_chapter_scroll_stream(
+        let (ch1, _) = build_ao3_chapter_scroll_stream(
             "Sample Fic",
             &meta,
             "Chapter 1",
             1,
             2,
-            &prose,
+            prose,
             true,
             false,
         );
-        let ch2 = build_ao3_chapter_scroll_stream(
+        let (ch2, _) = build_ao3_chapter_scroll_stream(
             "Sample Fic",
             &meta,
             "Chapter 2",
             2,
             2,
-            &prose,
+            prose,
             false,
             true,
         );
@@ -3512,5 +3815,343 @@ mod ao3_stream_tests {
         }
         assert!(ch1.contains(&Ao3ScrollLine::SectionHeader("Summary:".into())));
         assert!(!ch2.contains(&Ao3ScrollLine::SectionHeader("Summary:".into())));
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+    use crate::epub::{tests::stored_zip, EpubDocument};
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("rustmix-reader-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("BOOKS/FANFIC")).unwrap();
+        root
+    }
+
+    fn reader(root: &Path) -> ReaderUiState {
+        let mut reader = ReaderUiState::with_roots(
+            root.join("BOOKS").to_string_lossy(),
+            root.join("READER").to_string_lossy(),
+        );
+        reader.load_persistent_state();
+        reader
+    }
+
+    fn prose(tag: &str, words: usize) -> String {
+        (0..words)
+            .map(|index| format!("{tag}{index}{}", if index % 60 == 59 { "\n" } else { " " }))
+            .collect()
+    }
+
+    /// Chapters of 900, 3 and 700 words: long, shorter than a page, long.
+    fn write_epub(path: &Path) {
+        let chapters: Vec<String> = [("alpha", 900), ("beta", 3), ("gamma", 700)]
+            .iter()
+            .map(|(tag, words)| format!("<html><body><p>{}</p></body></html>", prose(tag, *words)))
+            .collect();
+        let bytes = stored_zip(&[
+            ("META-INF/container.xml", "<container><rootfiles><rootfile full-path='book.opf'/></rootfiles></container>"),
+            ("book.opf", "<package><metadata><dc:title>Paged</dc:title></metadata><manifest><item id='c1' href='c1.xhtml'/><item id='c2' href='c2.xhtml'/><item id='c3' href='c3.xhtml'/></manifest><spine><itemref idref='c1'/><itemref idref='c2'/><itemref idref='c3'/></spine></package>"),
+            ("c1.xhtml", &chapters[0]),
+            ("c2.xhtml", &chapters[1]),
+            ("c3.xhtml", &chapters[2]),
+        ]);
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn finish_loading(reader: &mut ReaderUiState) {
+        for _ in 0..20 {
+            if reader.loading.is_none() {
+                break;
+            }
+            assert_ne!(reader.tick(), ReaderTickOutcome::Failed);
+        }
+        assert!(reader.session.is_some());
+    }
+
+    fn open(reader: &mut ReaderUiState, path: &Path, format: BookFormat) {
+        let path = path.to_string_lossy().into_owned();
+        let resume = reader
+            .positions
+            .iter()
+            .find(|entry| entry.path == path)
+            .cloned();
+        let book = ReaderBook {
+            path,
+            title: "Paged".into(),
+            format,
+            size_bytes: 0,
+            modified_seconds: 0,
+            ao3: None,
+        };
+        reader.request_open_book(book, resume);
+        finish_loading(reader);
+    }
+
+    fn session(reader: &ReaderUiState) -> &ReaderSession {
+        reader.session.as_ref().unwrap()
+    }
+
+    fn page_text(reader: &ReaderUiState) -> String {
+        let page = session(reader).current_cached_page().unwrap();
+        let lines: Vec<&str> = page.lines.iter().map(|line| line.text.trim()).collect();
+        lines.join(" ")
+    }
+
+    /// Page forward to the end, returning every page.
+    fn read_through(reader: &mut ReaderUiState) -> Vec<String> {
+        let mut pages = vec![page_text(reader)];
+        for _ in 0..2000 {
+            let before = session(reader).current_location();
+            reader.next_page();
+            if session(reader).current_location() == before {
+                return pages;
+            }
+            pages.push(page_text(reader));
+        }
+        panic!("paging did not reach the end");
+    }
+
+    fn words(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn all_words() -> Vec<String> {
+        words(&[prose("alpha", 900), prose("beta", 3), prose("gamma", 700)].join(" "))
+    }
+
+    #[test]
+    fn library_opens_on_recent_once_something_was_read() {
+        let root = temp_root("tab");
+        assert_eq!(ReaderLibraryTab::default(), ReaderLibraryTab::Recent);
+        let mut state = reader(&root);
+        state.open_library();
+        assert_eq!(state.library_tab, ReaderLibraryTab::Books);
+        let path = root.join("BOOKS/A.TXT");
+        fs::write(&path, prose("word", 50)).unwrap();
+        open(&mut state, &path, BookFormat::Text);
+        state.library_tab = ReaderLibraryTab::Files;
+        state.open_library();
+        assert_eq!(state.library_tab, ReaderLibraryTab::Recent);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn epub_book_pages_through_every_word_and_back() {
+        let root = temp_root("pages");
+        let path = root.join("BOOKS/A.EPU");
+        write_epub(&path);
+        let mut state = reader(&root);
+        open(&mut state, &path, BookFormat::Epub);
+        let pages = read_through(&mut state);
+        assert!(pages.len() > 10);
+        assert_eq!(words(&pages.join(" ")), all_words());
+        assert_eq!(session(&state).progress_percent(), 100);
+        for expected in pages.iter().rev().skip(1) {
+            state.previous_page();
+            assert_eq!(&page_text(&state), expected);
+        }
+        assert!(session(&state).progress_percent() < 20);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn epub_book_reopens_on_every_page_after_restart() {
+        let root = temp_root("resume");
+        let path = root.join("BOOKS/A.EPU");
+        write_epub(&path);
+        let mut state = reader(&root);
+        open(&mut state, &path, BookFormat::Epub);
+        for _ in 0..12 {
+            state.next_page();
+            let (text, label) = (page_text(&state), session(&state).display_page_label());
+            let mut restarted = reader(&root);
+            assert!(restarted.request_continue());
+            finish_loading(&mut restarted);
+            assert_eq!(page_text(&restarted), text);
+            assert_eq!(session(&restarted).display_page_label(), label);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn epub_toc_jump_can_page_back_into_the_previous_chapter() {
+        let root = temp_root("toc");
+        let path = root.join("BOOKS/A.EPU");
+        write_epub(&path);
+        let mut state = reader(&root);
+        open(&mut state, &path, BookFormat::Epub);
+        state.toc_selected = 2;
+        assert!(state.open_selected_toc_entry());
+        assert!(page_text(&state).starts_with("gamma0 "));
+        state.previous_page();
+        assert_eq!(page_text(&state), "beta0 beta1 beta2");
+        state.previous_page();
+        assert!(page_text(&state).ends_with("alpha899"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changing_the_font_keeps_a_book_a_book_and_its_place() {
+        let root = temp_root("layout");
+        let path = root.join("BOOKS/A.EPU");
+        write_epub(&path);
+        let mut state = reader(&root);
+        open(&mut state, &path, BookFormat::Epub);
+        for _ in 0..4 {
+            state.next_page();
+        }
+        let first_word = words(&page_text(&state))[0].clone();
+        state.preferences.font_size = BookFontSize::XLarge;
+        assert!(state.request_layout_rebuild());
+        finish_loading(&mut state);
+        assert!(!session(&state).is_fanfic);
+        assert!(words(&page_text(&state)).contains(&first_word));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fanfic_reopens_on_every_line_after_restart() {
+        let root = temp_root("fanfic");
+        let path = root.join("BOOKS/FANFIC/A.EPU");
+        write_epub(&path);
+        let mut state = reader(&root);
+        open(&mut state, &path, BookFormat::Epub);
+        assert!(session(&state).is_fanfic);
+        let mut chapters = std::collections::BTreeSet::new();
+        for _ in 0..60 {
+            state.next_page();
+            let mut restarted = reader(&root);
+            assert!(restarted.request_continue());
+            finish_loading(&mut restarted);
+            let (was, now) = (session(&state), session(&restarted));
+            assert!(now.is_fanfic);
+            assert_eq!(now.current_chapter_idx, was.current_chapter_idx);
+            assert_eq!(now.scroll_line, was.scroll_line);
+            chapters.insert(now.current_chapter_idx);
+        }
+        assert_eq!(chapters.len(), 3);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn long_fanfic_keeps_its_ending() {
+        let root = temp_root("longfic");
+        let path = root.join("BOOKS/FANFIC/A.TXT");
+        fs::write(&path, format!("{}\nfinalword", prose("word", 40_000))).unwrap();
+        let mut state = reader(&root);
+        open(&mut state, &path, BookFormat::Text);
+        let session = session(&state);
+        assert!(session.ao3_scroll_lines.len() > 2500);
+        assert!(session.fanfic_text.contains("finalword"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn txt_book_reads_every_word_and_reopens_with_or_without_its_cache() {
+        let root = temp_root("txt");
+        let path = root.join("BOOKS/A.TXT");
+        fs::write(&path, prose("word", 3000)).unwrap();
+        let mut state = reader(&root);
+        open(&mut state, &path, BookFormat::Text);
+        for _ in 0..9 {
+            state.next_page();
+        }
+        let text = page_text(&state);
+        for drop_cache in [false, true] {
+            if drop_cache {
+                fs::remove_dir_all(root.join("READER").join("CACHE")).unwrap();
+            }
+            let mut restarted = reader(&root);
+            assert!(restarted.request_continue());
+            finish_loading(&mut restarted);
+            assert_eq!(page_text(&restarted), text);
+            // Back to the first word, then every word forward again.
+            for _ in 0..40 {
+                restarted.previous_page();
+            }
+            assert!(page_text(&restarted).starts_with("word0 "));
+            assert_eq!(session(&restarted).current_absolute_page(), 0);
+            let pages = read_through(&mut restarted);
+            assert_eq!(words(&pages.join(" ")), words(&prose("word", 3000)));
+            // Put the saved place back for the next round.
+            open(&mut state, &path, BookFormat::Text);
+            state.persist_current_session_best_effort();
+            while page_text(&state) != text {
+                state.previous_page();
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replaced_file_keeps_its_place() {
+        let root = temp_root("replaced");
+        let path = root.join("BOOKS/A.TXT");
+        fs::write(&path, prose("word", 3000)).unwrap();
+        let mut state = reader(&root);
+        open(&mut state, &path, BookFormat::Text);
+        for _ in 0..5 {
+            state.next_page();
+        }
+        let text = page_text(&state);
+        fs::write(&path, prose("word", 3500)).unwrap();
+        let mut restarted = reader(&root);
+        assert!(restarted.request_continue());
+        finish_loading(&mut restarted);
+        assert_eq!(page_text(&restarted), text);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn damaged_utf8_does_not_end_the_book() {
+        let bytes = b"one \xFF two \xC3\xA9 three \xC3";
+        let decoded = decode_with_offsets(bytes, TextEncoding::Utf8, 10);
+        let text: String = decoded.iter().map(|(character, _)| *character).collect();
+        assert_eq!(text, "one \u{FFFD} two \u{e9} three ");
+        assert_eq!(decoded.last().unwrap().1, 10 + bytes.len() as u64 - 1);
+    }
+
+    #[test]
+    fn wrapping_splits_only_words_longer_than_a_line() {
+        let text = "the quick brown fox abcdefghijklmnop end";
+        let decoded = decode_with_offsets(text.as_bytes(), TextEncoding::Utf8, 0);
+        let lines: Vec<String> = wrap_decoded(&decoded, 10, usize::MAX)
+            .into_iter()
+            .map(|(line, _)| line.text)
+            .collect();
+        assert_eq!(
+            lines,
+            ["the quick", "brown fox", "abcdefghij", "klmnop end"]
+        );
+    }
+
+    #[test]
+    fn epub_documents_with_a_huge_chapter_index_completely() {
+        let text = prose("w", 60_000);
+        let end = text.len() as u64;
+        let document = EpubDocument {
+            title: String::new(),
+            ao3: EpubAo3Meta::default(),
+            text,
+            toc: Vec::new(),
+            chapters: vec![crate::epub::EpubChapter {
+                number: 1,
+                label: String::new(),
+                text_offset: 0,
+                text_end_offset: end,
+                spine_index: 0,
+            }],
+            spine_count: 1,
+        };
+        let starts = epub_chapter_starts(&document);
+        let layout = ReaderPreferences::default().layout();
+        let offsets = index_epub_chapter(&document, layout, &starts[0]).unwrap();
+        assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        let last = read_epub_page(&document, layout, *offsets.last().unwrap(), 0).unwrap();
+        assert_eq!(last.next_byte_offset, end);
     }
 }

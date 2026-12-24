@@ -1623,7 +1623,7 @@ mod firmware {
                     }
                     ReaderTickOutcome::BackgroundCacheAdvanced => {
                         if let Some(session) = state.reader.session.as_ref() {
-                            info!("rustmix-wave=reader-background-cache indexed-percent={} pages={} complete={}", session.progress_percent(), session.page_offsets.len(), session.index_complete);
+                            info!("rustmix-wave=reader-background-cache indexed-percent={} pages={} complete={}", session.indexed_percent(), session.page_offsets.len(), session.index_complete);
                         }
                     }
                     ReaderTickOutcome::Failed => {

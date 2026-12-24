@@ -332,7 +332,7 @@ impl AppState {
                     self.calendar.refresh_events();
                 }
                 if target == ScreenRoute::Library {
-                    self.reader.refresh_library();
+                    self.reader.open_library();
                 }
                 if target == ScreenRoute::LuaApps {
                     self.lua_runtime.refresh_catalog(true);
@@ -617,7 +617,7 @@ impl AppState {
                     } else if self.reader.request_continue() {
                         self.router.navigate_to(ScreenRoute::ReaderLoading);
                     } else {
-                        self.reader.refresh_library();
+                        self.reader.open_library();
                         self.router.navigate_to(ScreenRoute::Library);
                     }
                 }
@@ -677,7 +677,7 @@ impl AppState {
                         }
                         ReaderOption::ClearGhosting => self.reader.request_clear_ghosting(),
                         ReaderOption::GoToLibrary => {
-                            self.reader.refresh_library();
+                            self.reader.open_library();
                             self.router.navigate_to(ScreenRoute::Library);
                         }
                         ReaderOption::GoHome => self.router.back_home(),
@@ -885,7 +885,13 @@ impl AppState {
     }
 
     fn sync_reader_orientation_for_active_route(&mut self) {
-        self.orientation = if self.router.current() == ScreenRoute::ReaderPage {
+        // The Fanfic page is laid out for portrait only.
+        let is_fanfic = self
+            .reader
+            .session
+            .as_ref()
+            .is_some_and(|session| session.is_fanfic);
+        self.orientation = if self.router.current() == ScreenRoute::ReaderPage && !is_fanfic {
             match self.reader.preferences.orientation {
                 ReaderOrientation::Portrait => DisplayOrientation::Portrait,
                 ReaderOrientation::Landscape => DisplayOrientation::Landscape,
