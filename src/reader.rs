@@ -2905,8 +2905,9 @@ fn read_book_details(
             Ok((txt_title(&head).unwrap_or_default(), text_ao3_meta(&head)))
         }
         BookFormat::Epub if fanfic => read_epub_ao3_on_worker(path).map(|(title, mut meta)| {
-            // Cards do not show these, and opening the work reads them again.
-            meta.summary.clear();
+            // Cards show only the start of the summary and no notes. Opening the
+            // work reads both again.
+            meta.summary = meta.summary.chars().take(400).collect();
             meta.notes.clear();
             (title, meta)
         }),
@@ -2932,6 +2933,10 @@ fn clean_ao3_meta(mut meta: EpubAo3Meta) -> EpubAo3Meta {
         (&mut meta.rating_text, &unknown.rating_text),
         (&mut meta.fandoms, &unknown.fandoms),
         (&mut meta.characters, &unknown.characters),
+        (&mut meta.warning_text, &unknown.warning_text),
+        (&mut meta.relationships, &unknown.relationships),
+        (&mut meta.additional_tags, &unknown.additional_tags),
+        (&mut meta.summary, &unknown.summary),
     ] {
         // Fandoms are often "original name | English name".
         let clean = display_title(field, "");
@@ -4109,8 +4114,8 @@ mod position_tests {
         let folder = root.join("BOOKS/FANFIC");
         let epub = stored_zip(&[
             ("META-INF/container.xml", "<container><rootfiles><rootfile full-path='content.opf'/></rootfiles></container>"),
-            ("content.opf", "<package><metadata><dc:title>A Fic</dc:title><dc:creator opf:role='aut'>first_author</dc:creator><dc:creator>second</dc:creator><dc:subject>Fanworks</dc:subject></metadata><manifest><item id='p' href='A_split_000.xhtml'/><item id='c' href='A_split_001.xhtml'/></manifest><spine><itemref idref='p'/><itemref idref='c'/></spine></package>"),
-            ("A_split_000.xhtml", "<html><body><h1>A Fic</h1><dl><dt>Rating:</dt><dd><a>Teen And Up Audiences</a></dd><dt>Archive Warning:</dt><dd><a>No Archive Warnings Apply</a></dd><dt>Category:</dt><dd><a>F/M</a></dd><dt>Fandom:</dt><dd><a>\u{546A}\u{8853} | Jujutsu Kaisen (Anime)</a></dd><dt>Characters:</dt><dd><a>Gojo Satoru</a>, <a>Itadori Yuuji</a></dd><dt>Stats:</dt><dd>Published: 2023-02-01 Words: 12,345 Chapters: 3/3</dd></dl></body></html>"),
+            ("content.opf", "<package><metadata><dc:title>A Fic</dc:title><dc:creator opf:role='aut'>first_author</dc:creator><dc:creator>second</dc:creator><dc:subject>Fanworks</dc:subject><dc:description>&lt;p&gt;They meet.&lt;/p&gt;&lt;p&gt;Again.&lt;/p&gt;</dc:description></metadata><manifest><item id='p' href='A_split_000.xhtml'/><item id='c' href='A_split_001.xhtml'/></manifest><spine><itemref idref='p'/><itemref idref='c'/></spine></package>"),
+            ("A_split_000.xhtml", "<html><body><h1>A Fic</h1><dl><dt>Rating:</dt><dd><a>Teen And Up Audiences</a></dd><dt>Archive Warning:</dt><dd><a>No Archive Warnings Apply</a></dd><dt>Category:</dt><dd><a>F/M</a></dd><dt>Fandom:</dt><dd><a>\u{546A}\u{8853} | Jujutsu Kaisen (Anime)</a></dd><dt>Relationship:</dt><dd><a>Gojo/Reader</a></dd><dt>Characters:</dt><dd><a>Gojo Satoru</a>, <a>Itadori Yuuji</a></dd><dt>Additional Tags:</dt><dd><a>Fluff</a>, <a>Slow Burn</a></dd><dt>Stats:</dt><dd>Published: 2023-02-01 Words: 12,345 Chapters: 3/3</dd></dl></body></html>"),
             ("A_split_001.xhtml", "<html><body><p>Story.</p></body></html>"),
         ]);
         fs::write(folder.join("A.EPU"), epub).unwrap();
@@ -4130,6 +4135,10 @@ mod position_tests {
             assert_eq!(meta(0).category_text, "F/M");
             assert_eq!(meta(0).fandoms, "Jujutsu Kaisen (Anime)");
             assert_eq!(meta(0).characters, "Gojo Satoru, Itadori Yuuji");
+            assert_eq!(meta(0).additional_tags, "Fluff, Slow Burn");
+            assert_eq!(meta(0).relationships, "Gojo/Reader");
+            assert_eq!(meta(0).summary, "They meet. Again.");
+            assert_eq!(meta(0).chapters, "3/3");
             assert_eq!(meta(0).words, "12,345");
             assert_eq!(state.fanfics[1].title, "B Fic");
             assert_eq!(meta(1).author, "Someone");

@@ -738,14 +738,14 @@ fn read_epub_ao3(path: impl AsRef<Path>) -> Result<(String, EpubAo3Meta), String
             break;
         }
     }
-    let ao3 = parse_ao3_opf_metadata(&epub.package, &preface, 0, spine_ids.len());
+    let ao3 = parse_ao3_opf_metadata(&epub.package, &preface, 0, 0);
     Ok((package_title(&epub.package), ao3))
 }
 
 /// Details from the `Author:`, `Rating:` and similar lines that start a TXT work.
 #[must_use]
 pub fn text_ao3_meta(text: &str) -> EpubAo3Meta {
-    let mut meta = parse_ao3_opf_metadata("", text, 0, 1);
+    let mut meta = parse_ao3_opf_metadata("", text, 0, 0);
     if let Some(author) = text
         .lines()
         .take(60)
@@ -985,8 +985,9 @@ fn parse_ao3_opf_metadata(
     if word_count > 0 {
         meta.words = word_count.to_string();
     }
-    let ch_total = chapter_count.max(1);
-    meta.chapters = format!("{ch_total}/{ch_total}");
+    if chapter_count > 0 {
+        meta.chapters = format!("{chapter_count}/{chapter_count}");
+    }
 
     let creators = all_element_texts(package, "creator");
     if !creators.is_empty() {
@@ -1083,7 +1084,7 @@ fn parse_ao3_opf_metadata(
             meta.relationships = pick(v);
         } else if let Some(v) = strip_any(line, &["Characters:", "Character:"]) {
             meta.characters = pick(v);
-        } else if let Some(v) = strip_any(line, &["Additional Tags:"]) {
+        } else if let Some(v) = strip_any(line, &["Additional Tags:", "Additional Tag:", "Tags:"]) {
             meta.additional_tags = pick(v);
         } else if line == "Summary" || line == "Summary:" {
             if !next.is_empty() {
