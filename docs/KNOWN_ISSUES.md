@@ -6,9 +6,7 @@ Open-Meteo requests can fail transiently with transport, TLS, timeout, or HTTP s
 
 ## Sleep and power-off
 
-Sleep-image mode ends in an AXP2101 power-off, or in ESP32-S3 deep sleep when an alarm is upcoming or USB power is present. Both restart the firmware on wake. The next alarm and any snooze are saved across the restart, but other state held only in memory is lost:
-
-- Alarm edits made on the device are not written to `ALARMS.TXT`, so waking from sleep reverts them.
+Sleep-image mode ends in an AXP2101 power-off, or in ESP32-S3 deep sleep when an alarm is upcoming or USB power is present. Both restart the firmware on wake. The next alarm and any snooze are saved across the restart. Alarm edits are saved to `ALARMS.TXT`; if that fails, the Alarms screen shows an error and the edit is lost at the next sleep.
 
 The device wakes about 90 seconds before an alarm. An alarm missed by a late wake still rings if the device starts within 30 minutes of its scheduled time.
 

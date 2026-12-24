@@ -1,5 +1,5 @@
 # RTC alarm schedules loaded at boot from /RUSTMIX/ALARMS.TXT.
-# Persistent edits are made off-device; the product UI edits runtime state only.
+# Edits saved on the device update the matching alarm row in this file.
 # Format: alarm=name,HH:MM,schedule,on|off,recurring|once
 # Recurring schedule values: daily, weekdays, weekends, or sun|mon|...|sat
 # One-time schedule value: YYYY-MM-DD

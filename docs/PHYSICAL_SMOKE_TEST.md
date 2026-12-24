@@ -22,6 +22,7 @@ Run this checklist after a release build or any cross-cutting runtime change.
 6. Repeat sleep entry with an upcoming alarm, press BOOT, and confirm the device restarts.
 7. Snooze a ringing alarm, enter sleep, and confirm it rings again at the snooze time.
 8. Enter sleep with an alarm several minutes away and confirm the device wakes early and rings on time.
+9. Change an alarm time on the device, enter sleep, wake it, and confirm the new time is kept.
 
 ## Reader
 
