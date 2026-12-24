@@ -1047,7 +1047,14 @@ pub fn eval_condition(
         let r_num = vars
             .get(right.trim())
             .and_then(|s| s.parse::<i64>().ok())
-            .or_else(|| right.trim().trim_matches('"').trim_matches('\'').parse::<i64>().ok());
+            .or_else(|| {
+                right
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .parse::<i64>()
+                    .ok()
+            });
         if let (Some(l), Some(r)) = (l_num, r_num) {
             return l >= r;
         }
@@ -1060,7 +1067,14 @@ pub fn eval_condition(
         let r_num = vars
             .get(right.trim())
             .and_then(|s| s.parse::<i64>().ok())
-            .or_else(|| right.trim().trim_matches('"').trim_matches('\'').parse::<i64>().ok());
+            .or_else(|| {
+                right
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .parse::<i64>()
+                    .ok()
+            });
         if let (Some(l), Some(r)) = (l_num, r_num) {
             return l <= r;
         }
@@ -1073,7 +1087,14 @@ pub fn eval_condition(
         let r_num = vars
             .get(right.trim())
             .and_then(|s| s.parse::<i64>().ok())
-            .or_else(|| right.trim().trim_matches('"').trim_matches('\'').parse::<i64>().ok());
+            .or_else(|| {
+                right
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .parse::<i64>()
+                    .ok()
+            });
         if let (Some(l), Some(r)) = (l_num, r_num) {
             return l > r;
         }
@@ -1086,7 +1107,14 @@ pub fn eval_condition(
         let r_num = vars
             .get(right.trim())
             .and_then(|s| s.parse::<i64>().ok())
-            .or_else(|| right.trim().trim_matches('"').trim_matches('\'').parse::<i64>().ok());
+            .or_else(|| {
+                right
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .parse::<i64>()
+                    .ok()
+            });
         if let (Some(l), Some(r)) = (l_num, r_num) {
             return l < r;
         }
@@ -1192,8 +1220,9 @@ pub fn evaluate_passage_text(
                 }
             } else {
                 let trimmed = block.trim();
-                let (is_cap, var_key) = if let Some(inner) =
-                    trimmed.strip_prefix("Cap(").and_then(|s| s.strip_suffix(')'))
+                let (is_cap, var_key) = if let Some(inner) = trimmed
+                    .strip_prefix("Cap(")
+                    .and_then(|s| s.strip_suffix(')'))
                 {
                     (true, inner.trim())
                 } else {
@@ -1348,7 +1377,8 @@ fn build_story_hub_text(dir: &Path) -> Option<String> {
         return None;
     }
 
-    let mut hub_header = String::from("TITLE: Story Collection\nAUTHOR: SD Stories\nSTART: start\n");
+    let mut hub_header =
+        String::from("TITLE: Story Collection\nAUTHOR: SD Stories\nSTART: start\n");
     let mut hub_menu = String::from("\n== start ==\nSelect a story to play:\n");
     let mut stories_content = String::new();
 
@@ -1934,10 +1964,7 @@ Kieran speaks.
         sim.choose_selected();
         assert_eq!(sim.current_node, "ch2_talk_hub");
         let hub3_choices = sim.visible_choices();
-        assert_eq!(
-            hub3_choices.last().unwrap().target,
-            "ch2_dawn_breach"
-        );
+        assert_eq!(hub3_choices.last().unwrap().target, "ch2_dawn_breach");
         sim.selected_choice = hub3_choices.len() - 1; // Proceed to Dawn
         sim.choose_selected();
         assert_eq!(sim.current_node, "ch2_dawn_breach");
@@ -2150,12 +2177,17 @@ Kieran speaks.
 
         // 1. Verify start node initial render
         let mut canvas = NativeGameCanvas::default();
-        game.render_initial(&mut canvas).expect("start render failed");
+        game.render_initial(&mut canvas)
+            .expect("start render failed");
         assert!(!canvas.commands().is_empty());
 
         // 2. Iterate through EVERY node in node_order and render
         let nodes = game.node_order.clone();
-        assert!(nodes.len() >= 50, "Expected at least 50 nodes, got {}", nodes.len());
+        assert!(
+            nodes.len() >= 50,
+            "Expected at least 50 nodes, got {}",
+            nodes.len()
+        );
 
         for node_id in &nodes {
             game.current_node = node_id.clone();
@@ -2177,8 +2209,9 @@ Kieran speaks.
             for p in 1..num_pages {
                 game.page = p;
                 let mut page_canvas = NativeGameCanvas::default();
-                game.render_initial(&mut page_canvas)
-                    .unwrap_or_else(|e| panic!("Failed to render node {} page {}: {}", node_id, p, e));
+                game.render_initial(&mut page_canvas).unwrap_or_else(|e| {
+                    panic!("Failed to render node {} page {}: {}", node_id, p, e)
+                });
             }
 
             // If node has choices, test Up/Down navigation render
@@ -2186,7 +2219,9 @@ Kieran speaks.
             if choices_count > 1 {
                 let mut nav_canvas = NativeGameCanvas::default();
                 game.apply_button_and_render(ButtonEvent::Down, &mut nav_canvas)
-                    .unwrap_or_else(|e| panic!("Failed Down navigation on node {}: {}", node_id, e));
+                    .unwrap_or_else(|e| {
+                        panic!("Failed Down navigation on node {}: {}", node_id, e)
+                    });
                 game.apply_button_and_render(ButtonEvent::Up, &mut nav_canvas)
                     .unwrap_or_else(|e| panic!("Failed Up navigation on node {}: {}", node_id, e));
             }

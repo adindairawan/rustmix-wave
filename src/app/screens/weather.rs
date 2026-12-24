@@ -35,7 +35,8 @@ pub fn render_weather(
         crate::regional::TemperatureUnit::Celsius => "--.- C",
         crate::regional::TemperatureUnit::Fahrenheit => "--.- F",
     };
-    let temperature = current.map_or_else(|| placeholder.into(), |value| value.temperature_label(unit));
+    let temperature =
+        current.map_or_else(|| placeholder.into(), |value| value.temperature_label(unit));
     let apparent = current.map_or_else(
         || placeholder.into(),
         |value| value.apparent_temperature_label(unit),
