@@ -59,7 +59,7 @@ TXT and EPUB opening is staged. The current page becomes available before full i
 
 ### Library tabs
 
-The Library has four tabs. Use SELECT on the **Change tab** row to cycle tabs, then rotate through rows and press SELECT to open a book or bookmark.
+The Library opens on **Recent**, or on Books until something has been read. Use SELECT on the **Change tab** row to cycle tabs, then rotate through rows and press SELECT to open a book or bookmark.
 
 | Tab | Purpose | Screenshot |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ Reader page controls:
 | SELECT | Open Reader Options |
 | BOOT long | Return to the Reader shell |
 
-TXT pages show encoding, page position, and cache state. EPUB pages additionally show chapter-relative progress.
+TXT pages show encoding, page position, and how much of the book has been read. EPUB pages show the page within the current chapter. Paging past the last page of a chapter opens the next chapter, and paging back from its first page opens the last page of the previous one. Books and fanfics reopen where you stopped, including after sleep.
 
 ### Reader Options
 

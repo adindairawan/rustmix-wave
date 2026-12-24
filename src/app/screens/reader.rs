@@ -66,6 +66,12 @@ pub fn render_continue_reading(
             } else {
                 format!("Saved Line {} is ready to restore.", resume.page_index + 1)
             }
+        } else if let Some(ch) = resume.epub_chapter.as_ref() {
+            format!(
+                "Saved Ch {} page {} is ready to restore.",
+                ch.chapter_number,
+                ch.page_text()
+            )
         } else {
             format!("Saved page {} is ready to restore.", resume.page_index + 1)
         };
@@ -191,8 +197,9 @@ pub fn render_library(
         );
     }
 
-    for (index, entry) in visible.iter().take(7).enumerate() {
-        let selected = reader.library_selected == index + 1;
+    let first = library_first_row(reader.library_selected);
+    for (index, entry) in visible.iter().skip(first).take(LIBRARY_ROWS).enumerate() {
+        let selected = reader.library_selected == first + index + 1;
         let columns = library_entry_columns(reader, entry);
         draw_row(
             display,
@@ -400,6 +407,15 @@ fn library_status(tab: ReaderLibraryTab, entry_count: usize) -> LibraryStatus {
     }
 }
 
+/// Library rows that fit between the tab control and the footer.
+const LIBRARY_ROWS: usize = 7;
+
+/// First visible entry, so the selected row stays on screen. Row 0 is the tab
+/// control, so entry `n` is selected as `n + 1`.
+const fn library_first_row(selected: usize) -> usize {
+    selected.saturating_sub(LIBRARY_ROWS)
+}
+
 fn library_entry_columns(
     reader: &crate::reader::ReaderUiState,
     entry: &crate::reader::ReaderLibraryEntry,
@@ -600,12 +616,12 @@ pub fn render_page(
             ui_body,
         )
         .draw(display)?;
-        let cache_label = format!("CACHE {}%", session.progress_percent());
+        let progress_label = format!("READ {}%", session.progress_percent());
         Text::new(
             if marked {
                 "MARKED"
             } else {
-                cache_label.as_str()
+                progress_label.as_str()
             },
             Point::new(if landscape { 590 } else { 358 }, status_baseline),
             ui_body,
@@ -882,9 +898,10 @@ fn render_ao3_continuous_scroll_page(
                 Text::new(&ch, Point::new(cx, y + 6), georgia_lg).draw(display)?;
                 y += 32;
             }
-            Ao3ScrollLine::BodyProse { text, .. } => {
+            Ao3ScrollLine::BodyProse { start, end, .. } => {
+                let text = session.fanfic_line_text(*start, *end);
                 let bounds = TextBounds::new(14, y - 20, 466, bottom_limit);
-                Text::new(&text, Point::new(14, y + 2), lucida_body)
+                Text::new(text, Point::new(14, y + 2), lucida_body)
                     .draw_clipped(display, bounds)?;
                 y += i32::from(lucida_body.line_height()) + 2;
             }
@@ -1404,6 +1421,14 @@ mod tests {
             bounds,
         );
         assert!(justified.len() > "one two three".len());
+    }
+
+    #[test]
+    fn library_scrolls_to_keep_the_selected_book_visible() {
+        for selected in 0..40 {
+            let first = super::library_first_row(selected);
+            assert!(selected == 0 || (first + 1..=first + super::LIBRARY_ROWS).contains(&selected));
+        }
     }
 
     #[test]

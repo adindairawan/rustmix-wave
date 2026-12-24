@@ -16,7 +16,7 @@ use miniz_oxide::inflate::decompress_to_vec;
 /// Maximum EPUB archive bytes accepted from removable storage.
 pub const EPUB_ARCHIVE_BYTES_LIMIT: usize = 16 * 1024 * 1024;
 /// Maximum central-directory records accepted from one EPUB.
-pub const EPUB_ARCHIVE_ENTRY_LIMIT: usize = 512;
+pub const EPUB_ARCHIVE_ENTRY_LIMIT: usize = 2048;
 /// Maximum compressed bytes extracted for one EPUB member.
 pub const EPUB_MEMBER_COMPRESSED_LIMIT: usize = 2 * 1024 * 1024;
 /// Maximum decompressed bytes extracted for one EPUB member.
@@ -24,11 +24,11 @@ pub const EPUB_MEMBER_UNCOMPRESSED_LIMIT: usize = 4 * 1024 * 1024;
 /// Maximum flattened reflowable text retained in RAM for one EPUB.
 pub const EPUB_REFLOW_TEXT_LIMIT: usize = 2 * 1024 * 1024;
 /// Maximum manifest records retained from one OPF package.
-pub const EPUB_MANIFEST_LIMIT: usize = 256;
+pub const EPUB_MANIFEST_LIMIT: usize = 2048;
 /// Maximum spine records retained from one OPF package.
-pub const EPUB_SPINE_LIMIT: usize = 128;
+pub const EPUB_SPINE_LIMIT: usize = 1024;
 /// Maximum TOC records rendered by the Reader UI.
-pub const EPUB_TOC_LIMIT: usize = 128;
+pub const EPUB_TOC_LIMIT: usize = 1024;
 /// Dedicated parser-worker stack budget.
 pub const EPUB_PARSER_WORKER_STACK_BYTES: usize = 24 * 1024;
 /// Lightweight OPF-title worker stack budget.
@@ -1263,7 +1263,7 @@ fn all_element_texts(xml: &str, local_name: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         fs,
         path::PathBuf,
@@ -1290,7 +1290,7 @@ mod tests {
         output.extend(value.to_le_bytes());
     }
 
-    fn stored_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+    pub(crate) fn stored_zip(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut output = Vec::new();
         let mut central = Vec::new();
         for (name, body) in entries {
