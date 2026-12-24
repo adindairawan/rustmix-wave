@@ -15,8 +15,8 @@ use std::{
 use crate::{
     buttons::ButtonEvent,
     epub::{
-        open_epub_on_worker, read_epub_title_on_worker, EpubAo3Meta, EpubDocument, EpubTocEntry,
-        EPUB_REFLOW_TEXT_LIMIT,
+        open_epub_on_worker, read_epub_ao3_on_worker, read_epub_title_on_worker, text_ao3_meta,
+        EpubAo3Meta, EpubDocument, EpubTocEntry, EPUB_REFLOW_TEXT_LIMIT,
     },
 };
 
@@ -1542,7 +1542,7 @@ impl ReaderUiState {
     }
 
     pub fn refresh_library(&mut self) {
-        match scan_library(&self.books_root, &self.books) {
+        match scan_library(&self.books_root, &self.books, false) {
             Ok(books) => {
                 self.books = books;
                 self.library_error = None;
@@ -1553,7 +1553,7 @@ impl ReaderUiState {
             }
         }
         let fanfic_path = Path::new(&self.books_root).join("FANFIC");
-        self.fanfics = scan_fanfics(&fanfic_path, &self.fanfics).unwrap_or_default();
+        self.fanfics = scan_library(&fanfic_path, &self.fanfics, true).unwrap_or_default();
         self.refresh_saved_titles();
         self.library_selected = 0;
     }
@@ -2433,7 +2433,7 @@ impl ReaderUiState {
     fn open_epub_session(
         &mut self,
         book: &ReaderBook,
-        document: EpubDocument,
+        mut document: EpubDocument,
         requested: Option<&ReaderLocation>,
     ) -> Result<ReaderSession, String> {
         let source_size = document.text_size_bytes();
@@ -2454,6 +2454,7 @@ impl ReaderUiState {
         // Only for Fanfic: a layout rebuild reopens this record, and AO3 data on
         // an ordinary book would turn it into a Fanfic session.
         if is_fanfic {
+            document.ao3 = clean_ao3_meta(document.ao3);
             session_book.ao3 = Some(document.ao3.clone());
         }
         let by_offset = chapter_index_for_offset(&epub_chapter_pages, requested_offset);
@@ -2613,7 +2614,10 @@ fn open_txt_fanfic_session(
         TextEncoding::Utf8 | TextEncoding::Utf8Bom => String::from_utf8_lossy(&bytes).into_owned(),
     };
     drop(bytes);
-    let meta = book.ao3.clone().unwrap_or_default();
+    let meta = book
+        .ao3
+        .clone()
+        .unwrap_or_else(|| clean_ao3_meta(text_ao3_meta(&raw)));
     // A TXT work has no chapters: render it as chapter 1 of 1 so the
     // header, meta box and closing notes all appear.
     let (ao3_scroll_lines, fanfic_text) =
@@ -2823,11 +2827,15 @@ fn wrap_plain_str(input: &str, max_chars: usize) -> Vec<String> {
 
 /// Scan one bounded Reader library[cite: 5].
 pub fn scan_txt_library(root: impl AsRef<Path>) -> Result<Vec<ReaderBook>, String> {
-    scan_library(root, &[])
+    scan_library(root, &[], false)
 }
 
 /// Scan a folder, reusing titles of unchanged files from the previous scan.
-fn scan_library(root: impl AsRef<Path>, known: &[ReaderBook]) -> Result<Vec<ReaderBook>, String> {
+fn scan_library(
+    root: impl AsRef<Path>,
+    known: &[ReaderBook],
+    fanfic: bool,
+) -> Result<Vec<ReaderBook>, String> {
     let root = root.as_ref();
     let mut books = Vec::new();
     let entries =
@@ -2857,20 +2865,11 @@ fn scan_library(root: impl AsRef<Path>, known: &[ReaderBook]) -> Result<Vec<Read
                 && book.size_bytes == size_bytes
                 && book.modified_seconds == modified_seconds
         });
-        let title = if let Some(book) = unchanged {
-            book.title.clone()
+        let (title, ao3) = if let Some(book) = unchanged {
+            (book.title.clone(), book.ao3.clone())
         } else {
-            let embedded = match format {
-                BookFormat::Epub => read_epub_title_on_worker(&path)
-                    .map_err(|error| {
-                        log::warn!(
-                            "rustmix-wave=reader-library-title status=fallback path={path_text} error={error}"
-                        );
-                    })
-                    .unwrap_or_default(),
-                BookFormat::Text => read_txt_title(&path).unwrap_or_default(),
-            };
-            display_title(&embedded, &fallback_title)
+            let (title, ao3) = read_book_details(&path, format, fanfic);
+            (display_title(&title, &fallback_title), ao3)
         };
         books.push(ReaderBook {
             path: path_text,
@@ -2878,7 +2877,7 @@ fn scan_library(root: impl AsRef<Path>, known: &[ReaderBook]) -> Result<Vec<Read
             format,
             size_bytes,
             modified_seconds,
-            ao3: None,
+            ao3,
         });
         if books.len() >= READER_LIBRARY_LIMIT {
             break;
@@ -2888,19 +2887,62 @@ fn scan_library(root: impl AsRef<Path>, known: &[ReaderBook]) -> Result<Vec<Read
     Ok(books)
 }
 
-/// Scan the `/RUSTMIX/BOOKS/FANFIC` subfolder without double-loading multi-MB EPUBs during directory listing.
+/// Scan the `/RUSTMIX/BOOKS/FANFIC` subfolder, reading each work's details but
+/// not its story text.
 pub fn scan_fanfic_library(root: impl AsRef<Path>) -> Result<Vec<ReaderBook>, String> {
-    scan_fanfics(root, &[])
+    scan_library(root, &[], true)
 }
 
-fn scan_fanfics(root: impl AsRef<Path>, known: &[ReaderBook]) -> Result<Vec<ReaderBook>, String> {
-    let mut works = scan_library(root, known)?;
-    for book in &mut works {
-        // Mark as a fanfic entry using lightweight default metadata during folder scan;
-        // full OPF + split_000 metadata is parsed on the 64KB worker when the work is opened.
-        book.ao3 = Some(EpubAo3Meta::default());
+/// Embedded title, and AO3 details for Fanfic. Both are blank if unreadable.
+fn read_book_details(
+    path: &Path,
+    format: BookFormat,
+    fanfic: bool,
+) -> (String, Option<EpubAo3Meta>) {
+    let details = match format {
+        BookFormat::Text => {
+            let head = read_txt_head(path);
+            Ok((txt_title(&head).unwrap_or_default(), text_ao3_meta(&head)))
+        }
+        BookFormat::Epub if fanfic => read_epub_ao3_on_worker(path).map(|(title, mut meta)| {
+            // Cards do not show these, and opening the work reads them again.
+            meta.summary.clear();
+            meta.notes.clear();
+            (title, meta)
+        }),
+        BookFormat::Epub => {
+            read_epub_title_on_worker(path).map(|title| (title, EpubAo3Meta::default()))
+        }
+    };
+    let (title, meta) = details.unwrap_or_else(|error| {
+        log::warn!(
+            "rustmix-wave=reader-library-title status=fallback path={} error={error}",
+            path.display()
+        );
+        Default::default()
+    });
+    (title, fanfic.then(|| clean_ao3_meta(meta)))
+}
+
+/// Keep only what the fonts can draw in the details shown on one line.
+fn clean_ao3_meta(mut meta: EpubAo3Meta) -> EpubAo3Meta {
+    let unknown = EpubAo3Meta::default();
+    for (field, fallback) in [
+        (&mut meta.author, &unknown.author),
+        (&mut meta.rating_text, &unknown.rating_text),
+        (&mut meta.fandoms, &unknown.fandoms),
+        (&mut meta.characters, &unknown.characters),
+    ] {
+        // Fandoms are often "original name | English name".
+        let clean = display_title(field, "");
+        let clean = clean.trim_start_matches(['|', ' ', ',']);
+        *field = if clean.is_empty() {
+            fallback.clone()
+        } else {
+            clean.to_string()
+        };
     }
-    Ok(works)
+    meta
 }
 
 /// Title in characters the fonts can draw, or `fallback` when nothing is left.
@@ -2914,18 +2956,21 @@ fn display_title(title: &str, fallback: &str) -> String {
     }
 }
 
-/// Read the `Title:` line that Project Gutenberg style TXT files start with.
-fn read_txt_title(path: &Path) -> Option<String> {
+/// First few KB of a TXT file, where details lines are.
+fn read_txt_head(path: &Path) -> String {
     let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    if let Ok(file) = File::open(path) {
+        let _ = file.take(4096).read_to_end(&mut bytes);
+    }
     let text = String::from_utf8_lossy(&bytes);
-    text.lines()
+    text.trim_start_matches('\u{FEFF}').to_string()
+}
+
+/// The `Title:` line that Project Gutenberg style TXT files start with.
+fn txt_title(head: &str) -> Option<String> {
+    head.lines()
         .find_map(|line| {
-            let line = line.trim_start_matches('\u{FEFF}').trim();
+            let line = line.trim();
             line.get(..6)
                 .filter(|label| label.eq_ignore_ascii_case("title:"))
                 .map(|_| line[6..].trim().to_string())
@@ -4054,6 +4099,43 @@ mod position_tests {
             assert_eq!(titles, ["BROKEN", "PLAIN", "Pride and Prejudice", title]);
             assert_eq!(state.fanfics[0].title, title);
             assert_eq!(state.recent[0].title, title);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fanfic_cards_show_the_details_stored_in_each_work() {
+        let root = temp_root("cards");
+        let folder = root.join("BOOKS/FANFIC");
+        let epub = stored_zip(&[
+            ("META-INF/container.xml", "<container><rootfiles><rootfile full-path='content.opf'/></rootfiles></container>"),
+            ("content.opf", "<package><metadata><dc:title>A Fic</dc:title><dc:creator opf:role='aut'>first_author</dc:creator><dc:creator>second</dc:creator><dc:subject>Fanworks</dc:subject></metadata><manifest><item id='p' href='A_split_000.xhtml'/><item id='c' href='A_split_001.xhtml'/></manifest><spine><itemref idref='p'/><itemref idref='c'/></spine></package>"),
+            ("A_split_000.xhtml", "<html><body><h1>A Fic</h1><dl><dt>Rating:</dt><dd><a>Teen And Up Audiences</a></dd><dt>Archive Warning:</dt><dd><a>No Archive Warnings Apply</a></dd><dt>Category:</dt><dd><a>F/M</a></dd><dt>Fandom:</dt><dd><a>\u{546A}\u{8853} | Jujutsu Kaisen (Anime)</a></dd><dt>Characters:</dt><dd><a>Gojo Satoru</a>, <a>Itadori Yuuji</a></dd><dt>Stats:</dt><dd>Published: 2023-02-01 Words: 12,345 Chapters: 3/3</dd></dl></body></html>"),
+            ("A_split_001.xhtml", "<html><body><p>Story.</p></body></html>"),
+        ]);
+        fs::write(folder.join("A.EPU"), epub).unwrap();
+        fs::write(
+            folder.join("B.TXT"),
+            "Title: B Fic\nAuthor: Someone\nFandom: Sherlock\n\nStory.",
+        )
+        .unwrap();
+        fs::write(folder.join("C.TXT"), "Just a story.").unwrap();
+        let mut state = reader(&root);
+        for _ in 0..2 {
+            state.refresh_library();
+            let meta = |index: usize| state.fanfics[index].ao3.as_ref().unwrap();
+            assert_eq!(state.fanfics[0].title, "A Fic");
+            assert_eq!(meta(0).author, "first_author, second");
+            assert_eq!(meta(0).rating_text, "Teen And Up Audiences");
+            assert_eq!(meta(0).category_text, "F/M");
+            assert_eq!(meta(0).fandoms, "Jujutsu Kaisen (Anime)");
+            assert_eq!(meta(0).characters, "Gojo Satoru, Itadori Yuuji");
+            assert_eq!(meta(0).words, "12,345");
+            assert_eq!(state.fanfics[1].title, "B Fic");
+            assert_eq!(meta(1).author, "Someone");
+            assert_eq!(meta(1).fandoms, "Sherlock");
+            assert_eq!(meta(2).author, "Unknown author");
+            assert_eq!(meta(2).fandoms, "Not listed");
         }
         let _ = fs::remove_dir_all(root);
     }

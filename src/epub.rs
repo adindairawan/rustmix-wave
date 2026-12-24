@@ -59,18 +59,19 @@ pub struct EpubAo3Meta {
 impl Default for EpubAo3Meta {
     fn default() -> Self {
         Self {
-            author: "Anonymous".into(),
-            rating_text: "Not Rated".into(),
-            warning_text: "No Archive Warnings Apply".into(),
-            category_text: "Gen".into(),
-            fandoms: "Original Work".into(),
-            relationships: "None".into(),
-            characters: "Original Characters".into(),
-            additional_tags: "AO3, Fanfiction".into(),
-            language: "English".into(),
-            published: "2025-01-01".into(),
-            words: "0".into(),
-            chapters: "1/1".into(),
+            // Say when a detail is missing instead of inventing one.
+            author: "Unknown author".into(),
+            rating_text: "Not listed".into(),
+            warning_text: String::new(),
+            category_text: String::new(),
+            fandoms: "Not listed".into(),
+            relationships: String::new(),
+            characters: "Not listed".into(),
+            additional_tags: String::new(),
+            language: String::new(),
+            published: String::new(),
+            words: String::new(),
+            chapters: String::new(),
             summary: String::new(),
             notes: String::new(),
         }
@@ -661,7 +662,15 @@ pub fn open_epub_on_worker(path: impl AsRef<Path>) -> Result<EpubDocument, Strin
     result
 }
 
-fn read_epub_title(path: impl AsRef<Path>) -> Result<String, String> {
+/// The parts of an EPUB that describe it, read without loading the whole file.
+struct EpubPackage {
+    file: File,
+    entries: Vec<ZipEntry>,
+    directory: String,
+    package: String,
+}
+
+fn read_package(path: impl AsRef<Path>) -> Result<EpubPackage, String> {
     let mut file = File::open(path).map_err(|error| format!("EPUB open failed: {error}"))?;
     let size = file
         .seek(SeekFrom::End(0))
@@ -692,7 +701,61 @@ fn read_epub_title(path: impl AsRef<Path>) -> Result<String, String> {
         .and_then(|tag| attribute(tag, "full-path"))
         .ok_or_else(|| "EPUB container rootfile missing".to_string())?;
     let opf_path = rootfile.trim_start_matches('/').replace('\\', "/");
-    Ok(package_title(&read_member(&mut file, &entries, &opf_path)?))
+    let package = read_member(&mut file, &entries, &opf_path)?;
+    let directory = opf_path
+        .rsplit_once('/')
+        .map_or_else(String::new, |(directory, _)| directory.to_string());
+    Ok(EpubPackage {
+        file,
+        entries,
+        directory,
+        package,
+    })
+}
+
+fn read_epub_title(path: impl AsRef<Path>) -> Result<String, String> {
+    Ok(package_title(&read_package(path)?.package))
+}
+
+/// Title and AO3 details for a library card.
+fn read_epub_ao3(path: impl AsRef<Path>) -> Result<(String, EpubAo3Meta), String> {
+    let mut epub = read_package(path)?;
+    let manifest = parse_manifest(&epub.package).unwrap_or_default();
+    let spine_ids = parse_spine_ids(&epub.package).unwrap_or_default();
+    let mut preface = String::new();
+    // AO3 puts its details page first; other exporters may add a cover before it.
+    for item in spine_ids.iter().take(3).filter_map(|id| manifest.get(id)) {
+        let member = normalize_archive_path(&epub.directory, &item.href);
+        let Ok(xhtml) = read_member(&mut epub.file, &epub.entries, &member) else {
+            continue;
+        };
+        let text = html_to_text(&xhtml);
+        if ["Rating:", "Fandom:", "Fandoms:"]
+            .iter()
+            .any(|label| text.lines().any(|line| line.trim().starts_with(label)))
+        {
+            preface = text;
+            break;
+        }
+    }
+    let ao3 = parse_ao3_opf_metadata(&epub.package, &preface, 0, spine_ids.len());
+    Ok((package_title(&epub.package), ao3))
+}
+
+/// Details from the `Author:`, `Rating:` and similar lines that start a TXT work.
+#[must_use]
+pub fn text_ao3_meta(text: &str) -> EpubAo3Meta {
+    let mut meta = parse_ao3_opf_metadata("", text, 0, 1);
+    if let Some(author) = text
+        .lines()
+        .take(60)
+        .find_map(|line| strip_any(line.trim(), &["Author:", "Authors:"]))
+        .map(str::trim)
+        .filter(|author| !author.is_empty())
+    {
+        meta.author = author.to_string();
+    }
+    meta
 }
 
 pub fn read_epub_title_on_worker(path: impl AsRef<Path>) -> Result<String, String> {
@@ -718,30 +781,10 @@ pub fn read_epub_title_on_worker(path: impl AsRef<Path>) -> Result<String, Strin
 pub fn read_epub_ao3_on_worker(path: impl AsRef<Path>) -> Result<(String, EpubAo3Meta), String> {
     let path = path.as_ref().to_path_buf();
     let path_clone = path.clone();
-    let read_fn = |p: std::path::PathBuf| -> Result<(String, EpubAo3Meta), String> {
-        let archive = ZipArchive::open(p)?;
-        let (_, package, package_dir) = epub_package(&archive)?;
-        let title = package_title(&package);
-        let mut preface_text = String::new();
-        if let (Ok(manifest), Ok(spine_ids)) = (parse_manifest(&package), parse_spine_ids(&package))
-        {
-            if let Some(first_id) = spine_ids.first() {
-                if let Some(item) = manifest.get(first_id) {
-                    let member = normalize_archive_path(&package_dir, &item.href);
-                    if let Ok(xhtml) = utf8_member(&archive, &member) {
-                        preface_text = html_to_text(&xhtml);
-                    }
-                }
-            }
-        }
-        let ao3 = parse_ao3_opf_metadata(&package, &preface_text, 0, 1);
-        Ok((title, ao3))
-    };
-
     let worker = std::thread::Builder::new()
         .name("epub-ao3".into())
-        .stack_size(EPUB_TITLE_WORKER_STACK_BYTES)
-        .spawn(move || read_fn(path));
+        .stack_size(EPUB_PARSER_WORKER_STACK_BYTES)
+        .spawn(move || read_epub_ao3(path));
     match worker {
         Ok(handle) => handle
             .join()
@@ -750,7 +793,7 @@ pub fn read_epub_ao3_on_worker(path: impl AsRef<Path>) -> Result<(String, EpubAo
             log::warn!(
                 "rustmix-wave=epub-ao3-worker status=start-failed error={error} fallback=inline"
             );
-            read_fn(path_clone)
+            read_epub_ao3(path_clone)
         }
     }
 }
@@ -945,8 +988,9 @@ fn parse_ao3_opf_metadata(
     let ch_total = chapter_count.max(1);
     meta.chapters = format!("{ch_total}/{ch_total}");
 
-    if let Some(creator) = first_element_text(package, "creator").filter(|s| !s.trim().is_empty()) {
-        meta.author = creator.trim().to_string();
+    let creators = all_element_texts(package, "creator");
+    if !creators.is_empty() {
+        meta.author = creators.join(", ");
     }
     if let Some(lang) = first_element_text(package, "language").filter(|s| !s.trim().is_empty()) {
         meta.language = if lang.trim().eq_ignore_ascii_case("en") {
@@ -993,7 +1037,7 @@ fn parse_ao3_opf_metadata(
             meta.category_text = subj;
         } else if subj.contains('/') || subj.contains(" & ") {
             ships.push(subj);
-        } else if lower != "fanfiction" && !lower.starts_with("ao3") {
+        } else if lower != "fanfiction" && lower != "fanworks" && !lower.starts_with("ao3") {
             if fandoms.is_empty() {
                 fandoms.push(subj);
             } else {
@@ -1012,7 +1056,7 @@ fn parse_ao3_opf_metadata(
     }
 
     // Scan AO3's preface text (split_000.xhtml) for exact tags, stats, summary and notes.
-    let preface: String = flattened_text.chars().take(4000).collect();
+    let preface: String = flattened_text.chars().take(12_000).collect();
     let lines: Vec<&str> = preface
         .lines()
         .map(str::trim)

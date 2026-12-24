@@ -262,19 +262,19 @@ fn draw_ao3_blurb_card(
         (
             0,
             0,
-            meta.rating_text.chars().next().unwrap_or('T'),
+            meta.rating_text.chars().next().unwrap_or('?'),
             selected,
         ),
         (
             24,
             0,
-            meta.category_text.chars().next().unwrap_or('/'),
+            meta.category_text.chars().next().unwrap_or('?'),
             false,
         ),
         (
             0,
             24,
-            meta.warning_text.chars().next().unwrap_or('!'),
+            meta.warning_text.chars().next().unwrap_or('?'),
             false,
         ),
         (24, 24, '=', false),
@@ -319,7 +319,7 @@ fn draw_ao3_blurb_card(
     let card_top = top;
     let top = top + (title_lines.len() as i32 - 1) * 24;
     Text::new(
-        &truncate(&format!("by {}", meta.author), 34),
+        &fit_line(&format!("by {}", meta.author), lucida_body, 372),
         Point::new(80, top + 48),
         lucida_body,
     )
@@ -336,7 +336,7 @@ fn draw_ao3_blurb_card(
         (154, "Character", meta.characters.as_str()),
     ] {
         Text::new(
-            &truncate(&format!("{label}: {value}"), 44),
+            &fit_line(&format!("{label}: {value}"), lucida_body, 432),
             Point::new(24, top + offset),
             lucida_body,
         )
@@ -348,13 +348,17 @@ fn draw_ao3_blurb_card(
         .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
         .draw(display)?;
     let words = if meta.words.is_empty() {
-        format!("{} KB", book.size_bytes / 1024)
+        format!("Size: {} KB", book.size_bytes / 1024)
     } else {
-        meta.words.clone()
+        format!("Words: {}", meta.words)
     };
-    let right_stat = page_info.unwrap_or("Format: EPUB");
+    let right_stat = page_info.unwrap_or(if book.format == BookFormat::Epub {
+        "Format: EPUB"
+    } else {
+        "Format: TXT"
+    });
     Text::new(
-        &format!("Words: {words}   |   {right_stat}"),
+        &format!("{words}   |   {right_stat}"),
         Point::new(24, top + 220),
         detail,
     )
@@ -1268,6 +1272,18 @@ fn draw_progress(display: &mut OrientedFrameBuffer<'_>, percent: u8) -> Result<(
 /// Pixels between the row marker and the badge column.
 const ROW_LABEL_WIDTH: i32 = 272;
 
+/// Shorten one line to a drawn width, ending with "..." if cut.
+fn fit_line(text: &str, style: crate::app::typography::UiTextStyle, max_width: i32) -> String {
+    if style.text_width(text) <= max_width {
+        return text.into();
+    }
+    let mut kept = text.to_string();
+    while !kept.is_empty() && style.text_width(&format!("{}...", kept.trim_end())) > max_width {
+        kept.pop();
+    }
+    format!("{}...", kept.trim_end())
+}
+
 /// Wrap a title to at most two lines by drawn width, ending with "..." if cut.
 fn wrap_title(
     title: &str,
@@ -1293,13 +1309,7 @@ fn wrap_title(
     if rest.is_empty() {
         return vec![first];
     }
-    let mut last = rest.to_string();
-    if !fits(&last) {
-        while !last.is_empty() && !fits(&format!("{}...", last.trim_end())) {
-            last.pop();
-        }
-        last = format!("{}...", last.trim_end());
-    }
+    let last = fit_line(rest, style, max_width);
     if first.is_empty() {
         vec![last]
     } else {
