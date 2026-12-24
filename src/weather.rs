@@ -851,16 +851,36 @@ mod tests {
     #[test]
     fn parses_current_conditions_and_four_day_forecast() {
         let data = parse_open_meteo_response(SAMPLE).unwrap();
-        assert_eq!(data.current.temperature_label(TemperatureUnit::Fahrenheit), "78.4 F");
-        assert_eq!(data.current.temperature_label(TemperatureUnit::Celsius), "25.8 C");
-        assert_eq!(data.current.apparent_temperature_label(TemperatureUnit::Fahrenheit), "79.7 F");
-        assert_eq!(data.current.apparent_temperature_label(TemperatureUnit::Celsius), "26.5 C");
+        assert_eq!(
+            data.current.temperature_label(TemperatureUnit::Fahrenheit),
+            "78.4 F"
+        );
+        assert_eq!(
+            data.current.temperature_label(TemperatureUnit::Celsius),
+            "25.8 C"
+        );
+        assert_eq!(
+            data.current
+                .apparent_temperature_label(TemperatureUnit::Fahrenheit),
+            "79.7 F"
+        );
+        assert_eq!(
+            data.current
+                .apparent_temperature_label(TemperatureUnit::Celsius),
+            "26.5 C"
+        );
         assert_eq!(data.current.wind_label(), "8.6 mph");
         assert_eq!(data.current.condition_label(), "Partly cloudy");
         assert_eq!(data.forecast.len(), 4);
         assert_eq!(data.forecast[1].condition_label(), "Rain");
-        assert_eq!(data.forecast[0].high_label(TemperatureUnit::Celsius), "26.7 C");
-        assert_eq!(data.forecast[0].low_label(TemperatureUnit::Celsius), "17.9 C");
+        assert_eq!(
+            data.forecast[0].high_label(TemperatureUnit::Celsius),
+            "26.7 C"
+        );
+        assert_eq!(
+            data.forecast[0].low_label(TemperatureUnit::Celsius),
+            "17.9 C"
+        );
     }
 
     #[test]
@@ -869,8 +889,14 @@ mod tests {
         snapshot.record_success(parse_open_meteo_response(SAMPLE).unwrap());
         snapshot.record_failure("temporary HTTP error");
         assert_eq!(snapshot.state, WeatherFetchState::Stale);
-        assert_eq!(snapshot.current_summary(TemperatureUnit::Celsius), "Partly cloudy  25.8 C");
-        assert_eq!(snapshot.current_summary(TemperatureUnit::Fahrenheit), "Partly cloudy  78.4 F");
+        assert_eq!(
+            snapshot.current_summary(TemperatureUnit::Celsius),
+            "Partly cloudy  25.8 C"
+        );
+        assert_eq!(
+            snapshot.current_summary(TemperatureUnit::Fahrenheit),
+            "Partly cloudy  78.4 F"
+        );
         assert_eq!(snapshot.forecast.len(), 4);
     }
 
@@ -894,8 +920,14 @@ mod tests {
         snapshot.record_success(parse_open_meteo_response(SAMPLE).unwrap());
         snapshot.mark_retrying("temporary transport failure");
         assert_eq!(snapshot.state, WeatherFetchState::Retrying);
-        assert_eq!(snapshot.current_summary(TemperatureUnit::Celsius), "Partly cloudy  25.8 C");
-        assert_eq!(snapshot.current_summary(TemperatureUnit::Fahrenheit), "Partly cloudy  78.4 F");
+        assert_eq!(
+            snapshot.current_summary(TemperatureUnit::Celsius),
+            "Partly cloudy  25.8 C"
+        );
+        assert_eq!(
+            snapshot.current_summary(TemperatureUnit::Fahrenheit),
+            "Partly cloudy  78.4 F"
+        );
         assert_eq!(snapshot.forecast.len(), 4);
     }
 
