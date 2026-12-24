@@ -180,7 +180,32 @@ impl<'a> Text<'a> {
             draw_glyph(display, cursor, glyph, self.style, bounds)?;
             cursor.x += i32::from(glyph.advance);
         }
+        #[cfg(test)]
+        if bounds.is_none() && !self.text.trim().is_empty() {
+            drawn::record(self.text, self.baseline, cursor.x);
+        }
         Ok(cursor)
+    }
+}
+
+/// Record of unclipped text, so tests can find text that does not fit.
+#[cfg(test)]
+pub(crate) mod drawn {
+    use std::cell::RefCell;
+
+    use embedded_graphics::prelude::Point;
+
+    thread_local! {
+        static LINES: RefCell<Vec<(String, Point, i32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn record(text: &str, baseline: Point, end: i32) {
+        LINES.with(|lines| lines.borrow_mut().push((text.into(), baseline, end)));
+    }
+
+    /// Return and forget every `(text, baseline, end x)` drawn on this thread.
+    pub fn take() -> Vec<(String, Point, i32)> {
+        LINES.with(|lines| core::mem::take(&mut *lines.borrow_mut()))
     }
 }
 
@@ -260,6 +285,29 @@ impl DisplayPreferences {
     #[must_use]
     pub const fn text_style(self, role: UiTextRole, color: BinaryColor) -> UiTextStyle {
         style_for(self.font_family, self.font_size, role, color)
+    }
+
+    /// Style for one line of text, stepped down in size until it fits `max_width`.
+    #[must_use]
+    pub fn fitted_style(
+        self,
+        role: UiTextRole,
+        color: BinaryColor,
+        text: &str,
+        max_width: i32,
+    ) -> UiTextStyle {
+        use UiFontSize::{Compact, Large, Standard};
+        let sizes: &[UiFontSize] = match self.font_size {
+            Large => &[Large, Standard, Compact],
+            Standard => &[Standard, Compact],
+            Compact => &[Compact],
+        };
+        [role, UiTextRole::Detail]
+            .iter()
+            .flat_map(|role| sizes.iter().map(move |size| (*role, *size)))
+            .map(|(role, size)| style_for(self.font_family, size, role, color))
+            .find(|style| style.text_width(text) <= max_width)
+            .unwrap_or_else(|| style_for(self.font_family, Compact, UiTextRole::Detail, color))
     }
 
     #[must_use]

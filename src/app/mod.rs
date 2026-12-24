@@ -74,6 +74,118 @@ mod tests {
     }
 
     #[test]
+    fn text_fits_every_screen_at_every_font_size() {
+        use super::{
+            display::{UiFontFamily, UiFontSize},
+            typography::drawn,
+        };
+        use crate::reader::{BookFormat, ReaderBook, ReaderLibraryTab};
+        use ScreenRoute::*;
+
+        let routes = [
+            Home,
+            Reader,
+            Productivity,
+            Games,
+            Tools,
+            Settings,
+            ContinueReading,
+            Library,
+            Bookmarks,
+            ReaderBookmarks,
+            ReaderLoading,
+            ReaderPage,
+            ReaderOptions,
+            ReaderPreferences,
+            ReaderToc,
+            Calendar,
+            CalendarAgenda,
+            CalendarEventDetails,
+            CalendarEventEditor,
+            CalendarDeleteConfirmation,
+            VoiceNotes,
+            VoiceNoteDetails,
+            VoiceNoteRecording,
+            GamesTbd,
+            LuaApps,
+            LuaGame,
+            LuaGameError,
+            Files,
+            Dictionary,
+            UnitConverter,
+            Alarms,
+            Audio,
+            AudioDetails,
+            Clock,
+            ClockDetails,
+            Display,
+            PowerKeyMenu,
+            DeviceInfo,
+            DeviceInfoBoard,
+            DeviceInfoRuntime,
+            Environment,
+            EnvironmentDetails,
+            Motion,
+            MotionEvents,
+            MotionDetails,
+            Network,
+            NetworkDetails,
+            WifiTransfer,
+            Weather,
+            WeatherDetails,
+        ];
+        let tabs = [
+            ReaderLibraryTab::Recent,
+            ReaderLibraryTab::Books,
+            ReaderLibraryTab::Fanfic,
+            ReaderLibraryTab::Bookmarks,
+        ];
+        let mut problems = std::collections::BTreeSet::new();
+        for family in [UiFontFamily::Inter, UiFontFamily::AtkinsonHyperlegible] {
+            for size in [UiFontSize::Compact, UiFontSize::Standard, UiFontSize::Large] {
+                for (route, tab) in routes
+                    .iter()
+                    .map(|route| (*route, ReaderLibraryTab::Files))
+                    .chain(tabs.iter().map(|tab| (Library, *tab)))
+                {
+                    let mut state = AppState::default();
+                    state.display.font_family = family;
+                    state.display.font_size = size;
+                    state.reader.books = vec![ReaderBook {
+                        path: "A.EPU".into(),
+                        title: "A Book".into(),
+                        format: BookFormat::Epub,
+                        size_bytes: 1,
+                        modified_seconds: 0,
+                        ao3: None,
+                    }];
+                    state.reader.fanfics = state.reader.books.clone();
+                    state.reader.library_tab = tab;
+                    state.router.navigate_to(route);
+                    let mut frame = FrameBuffer::new_white();
+                    drawn::take();
+                    render_current_screen(&mut frame, &state).unwrap();
+                    let lines = drawn::take();
+                    for (text, at, end) in &lines {
+                        if *end > 480 {
+                            problems.insert(format!("{route:?} {size:?}: {text:?} ends at {end}"));
+                        }
+                        for (other, start, _) in &lines {
+                            if start.y == at.y && start.x > at.x && *end > start.x {
+                                problems.insert(format!(
+                                    "{route:?} {size:?}: {text:?} runs into {other:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let problems: Vec<String> = problems.into_iter().collect();
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
     fn settings_display_renderer_is_reachable_from_home() {
         let mut frame = FrameBuffer::new_white();
         let mut state = AppState::default();
