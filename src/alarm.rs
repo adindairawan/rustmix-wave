@@ -1,11 +1,14 @@
 //! RTC alarm schedules loaded from removable SD storage.
 //!
 //! The PCF85063 exposes one hardware alarm slot. This module owns a bounded
-//! schedule list, computes the earliest local-time occurrence and exposes
-//! runtime-only UI actions. Persistent edits remain file-based so the mounted
-//! FAT filesystem stays read-only.
+//! schedule list, computes the earliest local-time occurrence and exposes UI
+//! actions. Edits are saved back to the SD definition file.
 
-use std::{fs, path::Path};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -352,9 +355,88 @@ impl Default for AlarmEngine {
 impl AlarmEngine {
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        // Recover from a power loss between the two renames in `save_to_path`.
+        let backup = path.with_extension("BAK");
+        if !path.exists() && backup.exists() {
+            fs::rename(&backup, path)
+                .with_context(|| format!("recover alarm config {}", path.display()))?;
+        }
         let text = fs::read_to_string(path)
             .with_context(|| format!("read alarm config {}", path.display()))?;
         Self::parse(&text)
+    }
+
+    /// Save edited alarms, keeping comments and unrelated lines. Returns whether
+    /// the file changed. A failure is kept for display on the Alarms screen.
+    pub fn save_to_path(&mut self, path: impl AsRef<Path>) -> Result<bool> {
+        let result = self.write_definitions(path.as_ref());
+        self.error = result
+            .as_ref()
+            .err()
+            .map(|_| "alarms not saved to SD".into());
+        result
+    }
+
+    fn write_definitions(&self, path: &Path) -> Result<bool> {
+        let current = fs::read_to_string(path)
+            .with_context(|| format!("read alarm config {}", path.display()))?;
+        let updated = self.updated_config(&current)?;
+        if updated == current {
+            return Ok(false);
+        }
+        let temporary = path.with_extension("TMP");
+        let backup = path.with_extension("BAK");
+        let written = File::create(&temporary).and_then(|mut file| {
+            file.write_all(updated.as_bytes())?;
+            file.sync_all()
+        });
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).with_context(|| format!("write {}", temporary.display()));
+        }
+        // FAT rename does not replace an existing file, so move the old one first.
+        let _ = fs::remove_file(&backup);
+        fs::rename(path, &backup).with_context(|| format!("backup {}", path.display()))?;
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = fs::rename(&backup, path);
+            let _ = fs::remove_file(&temporary);
+            return Err(error).with_context(|| format!("replace {}", path.display()));
+        }
+        let _ = fs::remove_file(&backup);
+        Ok(true)
+    }
+
+    /// Replace the alarm rows in `text` whose definitions changed.
+    fn updated_config(&self, text: &str) -> Result<String> {
+        let on_disk = Self::parse(text)?;
+        let same_rows = on_disk.alarms.len() == self.alarms.len()
+            && on_disk
+                .alarms
+                .iter()
+                .zip(&self.alarms)
+                .all(|(disk, edited)| disk.name == edited.name);
+        if !same_rows {
+            bail!("alarm config changed on SD since it was loaded");
+        }
+        let mut rows = on_disk.alarms.iter().zip(&self.alarms);
+        let mut updated = String::with_capacity(text.len() + 32);
+        for line in text.split_inclusive('\n') {
+            let is_alarm = line
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "alarm");
+            match is_alarm.then(|| rows.next()).flatten() {
+                Some((disk, edited)) if disk != edited => {
+                    let content = line.trim_end_matches(['\r', '\n']);
+                    updated.push_str(&format_alarm(edited));
+                    updated.push_str(&line[content.len()..]);
+                }
+                _ => updated.push_str(line),
+            }
+        }
+        if Self::parse(&updated)?.alarms != self.alarms {
+            bail!("edited alarms cannot be stored");
+        }
+        Ok(updated)
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -742,6 +824,24 @@ fn cycle_weekday_mask(current: u8, delta: i32) -> u8 {
         .position(|value| *value == current)
         .unwrap_or(0) as i32;
     OPTIONS[(index + delta).rem_euclid(OPTIONS.len() as i32) as usize]
+}
+
+fn format_alarm(alarm: &AlarmDefinition) -> String {
+    let (schedule, kind) = match alarm.schedule {
+        AlarmScheduleKind::Recurring { weekdays } => {
+            (weekday_mask_label(weekdays).to_lowercase(), "recurring")
+        }
+        AlarmScheduleKind::OneTime { year, month, day } => {
+            (format!("{year:04}-{month:02}-{day:02}"), "once")
+        }
+    };
+    format!(
+        "alarm={},{:02}:{:02},{schedule},{},{kind}",
+        alarm.name,
+        alarm.hour,
+        alarm.minute,
+        if alarm.enabled { "on" } else { "off" }
+    )
 }
 
 fn parse_alarm(value: &str) -> Result<AlarmDefinition> {
@@ -1161,6 +1261,79 @@ alarm=Flight,05:45,2026-06-10,on,once\n",
         for raw in [0, u64::MAX, 2026_13_01_07_30_00_00, 2026_02_30_07_30_00_00] {
             assert_eq!(decode_occurrence(raw), None);
         }
+    }
+
+    fn temp_config(name: &str, text: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("rustmix-alarm-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("ALARMS.TXT");
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn saved_edits_survive_reload_and_keep_other_lines() {
+        let path = temp_config(
+            "edit",
+            "# mine = keep\r\nsnooze_minutes=9\r\nalarm=Work,07:30,weekdays,on,recurring\r\nalarm=Gym, 18:00, mon|wed, off, recurring\r\n",
+        );
+        let mut engine = AlarmEngine::load_from_path(&path).unwrap();
+        assert!(!engine.save_to_path(&path).unwrap());
+        let now = local(2026, 6, 3, 3, 6, 0);
+        engine.apply_button(ButtonEvent::Select, now);
+        engine.apply_button(ButtonEvent::Up, now); // hour 08
+        for _ in 0..5 {
+            engine.apply_button(ButtonEvent::Select, now);
+        }
+        assert_eq!(
+            engine.apply_button(ButtonEvent::Select, now),
+            AlarmUiOutcome::Saved
+        );
+        assert!(engine.save_to_path(&path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# mine = keep\r\nsnooze_minutes=9\r\nalarm=Work,08:30,weekdays,on,recurring\r\nalarm=Gym, 18:00, mon|wed, off, recurring\r\n"
+        );
+        let reloaded = AlarmEngine::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.alarms, engine.alarms);
+        assert!(!path.with_extension("TMP").exists());
+        assert!(!path.with_extension("BAK").exists());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn dismissed_one_time_alarm_stays_off_after_reload() {
+        let path = temp_config("once", "alarm=Once,08:00,2026-06-03,on,once");
+        let mut engine = AlarmEngine::load_from_path(&path).unwrap();
+        let due = local(2026, 6, 3, 3, 8, 0);
+        assert!(engine.poll(due, false).triggered);
+        engine.dismiss_active(due);
+        assert!(engine.save_to_path(&path).unwrap());
+        assert!(!AlarmEngine::load_from_path(&path).unwrap().alarms[0].enabled);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_save_reports_error_and_leaves_changed_file_alone() {
+        let path = temp_config("conflict", "alarm=Work,07:30,daily,on,recurring\n");
+        let mut engine = AlarmEngine::load_from_path(&path).unwrap();
+        let replaced = "alarm=Other,06:00,daily,on,recurring\n";
+        fs::write(&path, replaced).unwrap();
+        assert!(engine.save_to_path(&path).is_err());
+        assert!(engine.snapshot().error.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), replaced);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn load_recovers_backup_after_interrupted_save() {
+        let path = temp_config("recover", "alarm=Work,07:30,daily,on,recurring\n");
+        fs::rename(&path, path.with_extension("BAK")).unwrap();
+        assert_eq!(AlarmEngine::load_from_path(&path).unwrap().alarms.len(), 1);
+        assert!(path.exists());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

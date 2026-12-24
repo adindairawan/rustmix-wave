@@ -68,7 +68,7 @@ pub fn render_alarms(
     }
 
     if let Some(editor) = alarms.editor.as_ref() {
-        Text::new("Runtime editor", Point::new(22, 154), heading).draw(display)?;
+        Text::new("Edit alarm", Point::new(22, 154), heading).draw(display)?;
         Text::new(
             &format!("Alarm: {}", editor.draft.name),
             Point::new(22, 194),
@@ -118,15 +118,9 @@ pub fn render_alarms(
             editor.field_index == 4,
             body,
         )?;
-        draw_action(
-            display,
-            548,
-            "Save runtime edit",
-            editor.field_index == 5,
-            body,
-        )?;
+        draw_action(display, 548, "Save alarm", editor.field_index == 5, body)?;
         Text::new(
-            "Edit ALARMS.TXT for persistent changes.",
+            "Saves to ALARMS.TXT on the SD card.",
             Point::new(22, 632),
             body,
         )

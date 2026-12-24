@@ -364,7 +364,7 @@ Settings is paginated. Rotate through rows, SELECT to open an item, and hold BOO
 <tr><td><img src="../screenshots/alarms.jpg" width="300" alt="Alarm schedule list"></td><td><img src="../screenshots/alarm-details.jpg" width="300" alt="Alarm editor"></td></tr>
 </table>
 
-The alarm list shows configured RTC schedules. The editor changes hour, minute, enable state, recurrence mode, and weekday/day schedule values.
+The alarm list shows configured RTC schedules. The editor changes hour, minute, enable state, recurrence mode, and weekday/day schedule values. Selecting Save alarm updates the matching row in `ALARMS.TXT`.
 
 | Control | Action |
 | --- | --- |

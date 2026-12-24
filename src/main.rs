@@ -1959,6 +1959,17 @@ mod firmware {
                         AlarmUiOutcome::Saved | AlarmUiOutcome::Snoozed | AlarmUiOutcome::Dismissed
                     ) {
                         sync_alarm_hardware(&mut alarm_engine, &mut board_services, state.regional);
+                        // Sleep restarts the firmware, so edits must reach the SD card.
+                        if outcome != AlarmUiOutcome::Snoozed {
+                            match alarm_engine.save_to_path(ALARMS_CONFIG_PATH) {
+                                Ok(changed) => info!(
+                                    "rustmix-wave=alarm-config-save status=ready changed={changed}"
+                                ),
+                                Err(error) => warn!(
+                                    "rustmix-wave=alarm-config-save status=failed error={error:#}"
+                                ),
+                            }
+                        }
                         state.update_alarm_snapshot(alarm_engine.snapshot());
                         log_alarm_snapshot(&state.alarms);
                     }
