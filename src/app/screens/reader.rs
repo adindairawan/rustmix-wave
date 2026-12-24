@@ -1298,8 +1298,17 @@ fn draw_row(
             Text::new(line, Point::new(58, first + index as i32 * 21), detail).draw(display)?;
         }
     }
-    Text::new(badge, Point::new(338, top + 32), body).draw(display)?;
-    Text::new(suffix, Point::new(402, top + 32), body).draw(display)?;
+    let color = if selected {
+        BinaryColor::Off
+    } else {
+        BinaryColor::On
+    };
+    for (text, left, width) in [(badge, 338, 58), (suffix, 402, 54)] {
+        let style = state
+            .display
+            .fitted_style(UiTextRole::Body, color, text, width);
+        Text::new(text, Point::new(left, top + 32), style).draw(display)?;
+    }
     Ok(())
 }
 
