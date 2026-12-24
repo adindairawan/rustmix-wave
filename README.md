@@ -5,6 +5,8 @@ This is a custom, upgraded build of the Rustmix Wave firmware for the Waveshare 
 **For the base firmware, hardware contracts, installation scripts, BLE remote usage, and original documentation, please visit the upstream repository:**  
 **[https://github.com/aimindseye/rustmix-wave](https://github.com/aimindseye/rustmix-wave)**
 
+Current release: **v1.0.0**
+
 ---
 
 ## Custom Improvements in this Build
@@ -38,6 +40,36 @@ This build introduces major upgrades focused on battery efficiency (both active/
 * **Shake Dice & Coin Flip (`src/games/shake_dice.rs`):** Native game wired through the Lua event bridge using the QMI8658 IMU so you can shake the board to roll. Supports Coin Toss (Heads/Tails), D4, D6, D8, D10, D12, and D20 with a rolling history strip and critical hit/miss callouts.
 * **Baba Tilt (`src/games/baba_tilt.rs`):** Native rule-pushing puzzle game (`YOU`, `STOP`, `PUSH`, `WIN`, `SINK`) controlled via board tilt or buttons, complete with undo history and custom level support.
 * **Multi-Level Puzzle Progression:** Extended default puzzle games (`Sokoban Tilt`, `Tilt Maze`) with multi-level progression.
+
+---
+
+## Using the Device
+
+| Control | Action |
+| --- | --- |
+| Power short | Open the display-maintenance menu |
+| Power long | Enter sleep-image mode |
+
+The [user guide](docs/USER_GUIDE.md) covers every screen, including the Reader, Dictionary, Calendar and Voice Notes, with photos from [`screenshots/`](screenshots/). See also [known issues](docs/KNOWN_ISSUES.md) and [SD card setup](docs/SD_CARD_SETUP.md).
+
+### Sensor-driven utilities and motion games
+
+The motion sensor drives Shake Dice, Baba Tilt, Tilt Maze, Motion 2048 and Sokoban Tilt. The board's other sensors feed the clock, alarms, battery status, and temperature and humidity screens.
+
+## Building and Flashing
+
+| Script | Purpose |
+| --- | --- |
+| `scripts/validate.sh` | Check formatting, repository rules and host tests |
+| `scripts/build-release-firmware.sh` | Build a release ELF bundle |
+| `scripts/flash-release.sh` | Flash a release ELF |
+| `scripts/test-release-flash-workflow.sh` | Test the release and flash scripts |
+
+Do not use `espflash write-bin`. It is a raw-address operation, and this project has no merged factory image with validated offsets. See [release generation](docs/RELEASE.md).
+
+### Main-task safety and worker isolation
+
+The main task owns the display, screen routing and hardware handles. Heavy work, such as EPUB parsing, weather requests and loading Lua apps, runs in separate short-lived workers. See the [architecture notes](docs/ARCHITECTURE.md).
 
 ---
 
