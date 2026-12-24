@@ -18,7 +18,8 @@ Run this checklist after a release build or any cross-cutting runtime change.
 2. Select `Clear ghosting now` and confirm a clean global refresh returns to the underlying screen.
 3. Press Power briefly, select Cancel, and confirm no sleep transition.
 4. Hold Power and confirm random sleep-image mode starts and network services suspend.
-5. Wait for the wake quiet guard and press Power to restore the prior route.
+5. With no alarm enabled and USB disconnected, press Power and confirm the device starts.
+6. Repeat sleep entry with an alarm enabled, press BOOT, and confirm the device restarts.
 
 ## Reader
 

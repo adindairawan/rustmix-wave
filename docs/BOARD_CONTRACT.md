@@ -29,7 +29,8 @@ Power-key product behavior:
 ```text
 Short Power press   Open display-maintenance menu
 Long Power press    Enter random sleep-image mode
-Wake Power press    Restore retained route after quiet guard
+Wake Power press    Start after full power-off (no alarm enabled, no USB)
+Wake BOOT press     Restart from deep sleep (alarm enabled or USB present)
 ```
 
 ## Storage
