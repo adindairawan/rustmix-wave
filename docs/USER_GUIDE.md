@@ -11,7 +11,7 @@ This guide describes the Rustmix Wave v1.0.0 user interface as shown by the refe
 | BOOT short | Contextual secondary action. On grid keyboards it toggles `NAV H` / `NAV V`. In Calendar it opens the daily agenda or creates a personal event from the agenda. In Sudoku and Minesweeper it toggles the active movement axis or cancels an edit/action mode. |
 | BOOT long | Hierarchical Back. On editors it cancels and returns without saving. |
 | Power short | Open the display-maintenance menu. Select **Clear ghosting now** for a full e-paper base refresh, or select **Cancel**. |
-| Power long | Enter random sleep-image mode. After the wake guard quiet interval, press Power briefly to restore the previous screen. |
+| Power long | Enter random sleep-image mode. See [Power-key maintenance and sleep](#7-power-key-maintenance-and-sleep) for how to wake the device. |
 
 The bottom footer on each screen repeats the controls that are valid in that context.
 
@@ -487,7 +487,14 @@ A long Power press enters sleep-image mode:
 
 <img src="../screenshots/sleep.jpg" width="360" alt="Sleep image mode">
 
-The firmware selects a random image from `/sdcard/RUSTMIX/SLEEP`, suspends network activity, sleeps the panel, retains the prior route, and uses a wake guard so the entry press is not mistaken for an immediate wake press.
+The firmware selects a random image from `/sdcard/RUSTMIX/SLEEP`, suspends network activity, and sleeps the panel. It enters the same mode automatically after one hour without activity. How to wake it depends on its state when it went to sleep:
+
+| State at sleep entry | Sleep type | Wake with |
+| --- | --- | --- |
+| No alarm enabled, no USB power | Full power-off | Power |
+| Alarm enabled or USB connected | Deep sleep | BOOT, or the alarm timer |
+
+Waking restarts the firmware, so it does not return to the previous screen. Connecting USB while the device is off charges it without waking the display.
 
 ## 8. Screenshot index
 

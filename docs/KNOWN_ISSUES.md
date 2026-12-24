@@ -4,9 +4,13 @@
 
 Open-Meteo requests can fail transiently with transport, TLS, timeout, or HTTP service errors. The device already applies bounded retries, delayed backoff, and last-known-good in-memory retention. A cold boot with no successful fetch may still end in a readable `Weather unavailable` state.
 
-## MCU deep sleep
+## Sleep and power-off
 
-Sleep-image mode suspends network services, sleeps the e-paper panel, and disables the panel rail, but the MCU event loop remains active. This preserves validated AXP2101 Power-key polling and GPIO45 RTC-alarm handling. Full MCU deep sleep remains deferred.
+Sleep-image mode ends in an AXP2101 power-off, or in ESP32-S3 deep sleep when an alarm is enabled or USB power is present. Both restart the firmware on wake, so state held only in memory is lost:
+
+- A snoozed alarm is not saved. The device wakes at the snooze time, but the alarm does not ring.
+- Alarms ring only while the clock is within their scheduled minute. A late wake from deep sleep can miss one.
+- An expired one-time alarm that is still enabled counts as armed, so the device uses deep sleep instead of the lower-power AXP2101 power-off.
 
 ## EPUB scope
 

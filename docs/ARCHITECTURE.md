@@ -111,7 +111,7 @@ The SSD1677 panel is native `800 × 480`. UI screens render to a logical portrai
 - Reader clear-ghosting actions
 - Power short-press display-maintenance actions
 
-The physical Power key does not write the panel directly. A short Power press opens `src/power_key_menu.rs`; selecting `Clear ghosting now` queues the shared manual global refresh path. A long Power press enters the existing sleep-image path.
+The physical Power key does not write the panel directly. A short Power press opens `src/power_key_menu.rs`; selecting `Clear ghosting now` queues the shared manual global refresh path. A long Power press enters the sleep-image path, which ends in AXP2101 power-off, or in ESP32-S3 deep sleep when an alarm is enabled or USB power is present.
 
 ## Power-key and BOOT-button ownership
 
@@ -120,7 +120,8 @@ The physical Power key does not write the panel directly. A short Power press op
 ```text
 Power short press -> display-maintenance menu
 Power long press  -> sleep-image mode
-Power wake press  -> restore retained route after wake guard
+Power wake press  -> cold start after AXP2101 power-off
+BOOT wake press   -> restart from ESP32-S3 deep sleep
 ```
 
 GPIO0 BOOT remains the UI navigation key:
