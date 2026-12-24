@@ -59,6 +59,8 @@ TXT and EPUB opening is staged. The current page becomes available before full i
 
 ### Library tabs
 
+Lists show the title stored inside each EPUB, or the `Title:` line at the start of a TXT file. Files with neither show their short file name.
+
 The Library opens on **Recent**, or on Books until something has been read. Use SELECT on the **Change tab** row to cycle tabs, then rotate through rows and press SELECT to open a book or bookmark.
 
 | Tab | Purpose | Screenshot |

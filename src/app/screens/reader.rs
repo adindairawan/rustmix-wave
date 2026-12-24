@@ -206,7 +206,7 @@ pub fn render_library(
             state,
             248 + index as i32 * 58,
             selected,
-            &truncate(&entry.book.title, 25),
+            &entry.book.title,
             columns.badge.as_str(),
             columns.suffix.as_str(),
         )?;
@@ -306,12 +306,18 @@ fn draw_ao3_blurb_card(
     }
 
     let prefix = if selected { "> " } else { "" };
-    Text::new(
-        &truncate(&format!("{prefix}{}", book.title), 26),
-        Point::new(80, top + 28),
-        georgia_md,
-    )
-    .draw(display)?;
+    let title_lines = wrap_title(&format!("{prefix}{}", book.title), georgia_md, 372);
+    for (index, line) in title_lines.iter().enumerate() {
+        Text::new(
+            line,
+            Point::new(80, top + 28 + index as i32 * 24),
+            georgia_md,
+        )
+        .draw(display)?;
+    }
+    // A second title line moves the details into the card's spare space.
+    let card_top = top;
+    let top = top + (title_lines.len() as i32 - 1) * 24;
     Text::new(
         &truncate(&format!("by {}", meta.author), 34),
         Point::new(80, top + 48),
@@ -337,6 +343,7 @@ fn draw_ao3_blurb_card(
         .draw(display)?;
     }
 
+    let top = card_top;
     Rectangle::new(Point::new(24, top + 198), Size::new(432, 1))
         .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
         .draw(display)?;
@@ -1226,7 +1233,22 @@ fn draw_row(
         body,
     )
     .draw(display)?;
-    Text::new(label, Point::new(58, top + 32), body).draw(display)?;
+    // Long labels, such as real book titles, use two smaller lines.
+    if body.text_width(label) <= ROW_LABEL_WIDTH {
+        Text::new(label, Point::new(58, top + 32), body).draw(display)?;
+    } else {
+        let color = if selected {
+            BinaryColor::Off
+        } else {
+            BinaryColor::On
+        };
+        let detail = state.display.text_style(UiTextRole::Detail, color);
+        let lines = wrap_title(label, detail, ROW_LABEL_WIDTH);
+        let first = top + if lines.len() == 1 { 31 } else { 21 };
+        for (index, line) in lines.iter().enumerate() {
+            Text::new(line, Point::new(58, first + index as i32 * 21), detail).draw(display)?;
+        }
+    }
     Text::new(badge, Point::new(338, top + 32), body).draw(display)?;
     Text::new(suffix, Point::new(402, top + 32), body).draw(display)?;
     Ok(())
@@ -1241,6 +1263,48 @@ fn draw_progress(display: &mut OrientedFrameBuffer<'_>, percent: u8) -> Result<(
         .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
         .draw(display)?;
     Ok(())
+}
+
+/// Pixels between the row marker and the badge column.
+const ROW_LABEL_WIDTH: i32 = 272;
+
+/// Wrap a title to at most two lines by drawn width, ending with "..." if cut.
+fn wrap_title(
+    title: &str,
+    style: crate::app::typography::UiTextStyle,
+    max_width: i32,
+) -> Vec<String> {
+    let fits = |text: &str| style.text_width(text) <= max_width;
+    let mut first = String::new();
+    let mut rest = title.trim();
+    while !rest.is_empty() {
+        let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+        let candidate = if first.is_empty() {
+            word.to_string()
+        } else {
+            format!("{first} {word}")
+        };
+        if !fits(&candidate) {
+            break;
+        }
+        first = candidate;
+        rest = tail.trim_start();
+    }
+    if rest.is_empty() {
+        return vec![first];
+    }
+    let mut last = rest.to_string();
+    if !fits(&last) {
+        while !last.is_empty() && !fits(&format!("{}...", last.trim_end())) {
+            last.pop();
+        }
+        last = format!("{}...", last.trim_end());
+    }
+    if first.is_empty() {
+        vec![last]
+    } else {
+        vec![first, last]
+    }
 }
 
 fn truncate(value: &str, max_chars: usize) -> String {
@@ -1421,6 +1485,21 @@ mod tests {
             bounds,
         );
         assert!(justified.len() > "one two three".len());
+    }
+
+    #[test]
+    fn long_titles_wrap_to_two_lines_that_fit() {
+        let style = AppState::default().display.detail_style();
+        let width = super::ROW_LABEL_WIDTH;
+        assert_eq!(super::wrap_title("Emma", style, width), ["Emma"]);
+        let title = "The Curious Incident of the Dog in the Night-Time";
+        let lines = super::wrap_title(title, style, width);
+        assert_eq!(lines.join(" "), title);
+        for long in [title.repeat(4), "x".repeat(200)] {
+            let lines = super::wrap_title(&long, style, width);
+            assert!(lines.len() <= 2 && lines.last().unwrap().ends_with("..."));
+            assert!(lines.iter().all(|line| style.text_width(line) <= width));
+        }
     }
 
     #[test]
