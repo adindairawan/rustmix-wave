@@ -5,7 +5,7 @@ use core::convert::Infallible;
 use embedded_graphics::{
     pixelcolor::BinaryColor,
     prelude::{Drawable, Point, Primitive, Size},
-    primitives::{PrimitiveStyle, Rectangle},
+    primitives::{Circle, Line, PrimitiveStyle, Rectangle},
 };
 
 use crate::{
@@ -247,7 +247,6 @@ fn draw_ao3_blurb_card(
         crate::reader::BookFontSize::Small,
         theme,
     );
-    let detail = state.display.detail_style();
 
     Rectangle::new(Point::new(14, top), Size::new(452, 236))
         .into_styled(PrimitiveStyle::with_stroke(
@@ -256,53 +255,67 @@ fn draw_ao3_blurb_card(
         ))
         .draw(display)?;
 
-    let gx = 24;
-    let gy = top + 12;
-    for (dx, dy, sym, invert) in [
+    // AO3's four squares: rating, category, warnings, and finished or not.
+    let warning = match meta.warning_text.as_str() {
+        "" => '?',
+        text if text.contains("No Archive Warnings") => ' ',
+        text if text.contains("Chose Not") => '?',
+        _ => '!',
+    };
+    for (dx, dy, symbol, invert) in [
         (
             0,
             0,
-            meta.rating_text.chars().next().unwrap_or('T'),
+            meta.rating_text.chars().next().unwrap_or('?'),
             selected,
         ),
         (
             24,
             0,
-            meta.category_text.chars().next().unwrap_or('/'),
+            meta.category_text.chars().next().unwrap_or('?'),
             false,
         ),
-        (
-            0,
-            24,
-            meta.warning_text.chars().next().unwrap_or('!'),
-            false,
-        ),
-        (24, 24, '=', false),
+        (0, 24, warning, false),
+        (24, 24, ' ', false),
     ] {
-        let cell_pt = Point::new(gx + dx, gy + dy);
-        if invert {
-            Rectangle::new(cell_pt, Size::new(22, 22))
-                .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
-                .draw(display)?;
-            Text::new(
-                &sym.to_string(),
-                Point::new(gx + dx + 6, gy + dy + 16),
-                state
-                    .display
-                    .text_style(UiTextRole::Detail, BinaryColor::Off),
-            )
-            .draw(display)?;
+        let cell = Point::new(24 + dx, top + 12 + dy);
+        let (fill, color) = if invert {
+            (PrimitiveStyle::with_fill(BinaryColor::On), BinaryColor::Off)
         } else {
-            Rectangle::new(cell_pt, Size::new(22, 22))
-                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
-                .draw(display)?;
-            Text::new(
-                &sym.to_string(),
-                Point::new(gx + dx + 6, gy + dy + 16),
-                detail,
+            (
+                PrimitiveStyle::with_stroke(BinaryColor::On, 1),
+                BinaryColor::On,
             )
+        };
+        Rectangle::new(cell, Size::new(22, 22))
+            .into_styled(fill)
             .draw(display)?;
+        Text::new(
+            &symbol.to_string(),
+            cell + Point::new(6, 16),
+            state.display.text_style(UiTextRole::Detail, color),
+        )
+        .draw(display)?;
+    }
+    let status = Point::new(48, top + 36);
+    let stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 2);
+    match meta.chapters.split_once('/') {
+        Some((posted, total)) if posted == total => {
+            for (from, to) in [((5, 11), (9, 16)), ((9, 16), (16, 5))] {
+                Line::new(status + Point::from(from), status + Point::from(to))
+                    .into_styled(stroke)
+                    .draw(display)?;
+            }
         }
+        Some(_) => {
+            Circle::new(status + Point::new(4, 4), 14)
+                .into_styled(stroke)
+                .draw(display)?;
+            Line::new(status + Point::new(7, 14), status + Point::new(14, 7))
+                .into_styled(stroke)
+                .draw(display)?;
+        }
+        None => {}
     }
 
     let prefix = if selected { "> " } else { "" };
@@ -315,48 +328,84 @@ fn draw_ao3_blurb_card(
         )
         .draw(display)?;
     }
-    // A second title line moves the details into the card's spare space.
-    let card_top = top;
-    let top = top + (title_lines.len() as i32 - 1) * 24;
+    // A second title line pushes the rest of the heading down.
+    let heading = top + (title_lines.len() as i32 - 1) * 24;
     Text::new(
-        &truncate(&format!("by {}", meta.author), 34),
-        Point::new(80, top + 48),
+        &fit_line(&format!("by {}", meta.author), lucida_body, 372),
+        Point::new(80, heading + 47),
         lucida_body,
     )
     .draw(display)?;
-
-    Rectangle::new(Point::new(24, top + 72), Size::new(432, 1))
+    Text::new(
+        &fit_line(&meta.fandoms, lucida_body, 372),
+        Point::new(80, heading + 66),
+        lucida_body,
+    )
+    .draw(display)?;
+    Rectangle::new(Point::new(24, heading + 74), Size::new(432, 1))
         .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
         .draw(display)?;
 
-    // Only Rating, Fandom and Character inside the Library blurb card.
-    for (offset, label, value) in [
-        (98, "Rating", meta.rating_text.as_str()),
-        (126, "Fandom", meta.fandoms.as_str()),
-        (154, "Character", meta.characters.as_str()),
-    ] {
-        Text::new(
-            &truncate(&format!("{label}: {value}"), 44),
-            Point::new(24, top + offset),
-            lucida_body,
-        )
-        .draw(display)?;
+    // AO3 lists every tag together: warnings in bold, then relationships,
+    // characters and additional tags. The summary uses the remaining lines.
+    let line_count = if title_lines.len() > 1 { 5 } else { 6 };
+    let tags = [
+        &meta.warning_text,
+        &meta.relationships,
+        &meta.characters,
+        &meta.additional_tags,
+    ]
+    .into_iter()
+    .filter(|value| !value.is_empty() && **value != default_meta.characters)
+    .map(String::as_str)
+    .collect::<Vec<_>>()
+    .join(", ");
+    let mut lines = if tags.is_empty() {
+        vec!["No tags listed".to_string()]
+    } else {
+        let limit = if meta.summary.is_empty() {
+            line_count
+        } else {
+            3
+        };
+        wrap_lines(&tags, lucida_body, 432, limit)
+    };
+    let mut bold_left = meta.warning_text.len();
+    let first = heading + 92;
+    for (index, line) in lines.iter().enumerate() {
+        let bold = line.get(..bold_left.min(line.len())).unwrap_or("");
+        Text::new(bold, Point::new(25, first + index as i32 * 19), lucida_body).draw(display)?;
+        bold_left = bold_left.saturating_sub(line.len() + 1);
+    }
+    if !meta.summary.is_empty() {
+        let limit = line_count - lines.len();
+        lines.extend(wrap_lines(&meta.summary, lucida_body, 432, limit));
+    }
+    for (index, line) in lines.iter().enumerate() {
+        Text::new(line, Point::new(24, first + index as i32 * 19), lucida_body).draw(display)?;
     }
 
-    let top = card_top;
-    Rectangle::new(Point::new(24, top + 198), Size::new(432, 1))
+    Rectangle::new(Point::new(24, top + 202), Size::new(432, 1))
         .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
         .draw(display)?;
-    let words = if meta.words.is_empty() {
-        format!("{} KB", book.size_bytes / 1024)
+    let mut stats = Vec::new();
+    if meta.words.is_empty() {
+        stats.push(format!("Size: {} KB", book.size_bytes / 1024));
     } else {
-        meta.words.clone()
-    };
-    let right_stat = page_info.unwrap_or("Format: EPUB");
+        stats.push(format!("Words: {}", meta.words));
+    }
+    if !meta.chapters.is_empty() {
+        stats.push(format!("Chapters: {}", meta.chapters));
+    }
+    if let Some(saved) = page_info {
+        stats.push(saved.into());
+    } else if !meta.language.is_empty() {
+        stats.insert(0, meta.language.clone());
+    }
     Text::new(
-        &format!("Words: {words}   |   {right_stat}"),
-        Point::new(24, top + 220),
-        detail,
+        &fit_line(&stats.join("   "), lucida_body, 432),
+        Point::new(24, top + 222),
+        lucida_body,
     )
     .draw(display)?;
     Ok(())
@@ -1268,43 +1317,60 @@ fn draw_progress(display: &mut OrientedFrameBuffer<'_>, percent: u8) -> Result<(
 /// Pixels between the row marker and the badge column.
 const ROW_LABEL_WIDTH: i32 = 272;
 
+/// Shorten one line to a drawn width, ending with "..." if cut.
+fn fit_line(text: &str, style: crate::app::typography::UiTextStyle, max_width: i32) -> String {
+    if style.text_width(text) <= max_width {
+        return text.into();
+    }
+    let mut kept = text.to_string();
+    while !kept.is_empty() && style.text_width(&format!("{}...", kept.trim_end())) > max_width {
+        kept.pop();
+    }
+    format!("{}...", kept.trim_end())
+}
+
 /// Wrap a title to at most two lines by drawn width, ending with "..." if cut.
 fn wrap_title(
     title: &str,
     style: crate::app::typography::UiTextStyle,
     max_width: i32,
 ) -> Vec<String> {
-    let fits = |text: &str| style.text_width(text) <= max_width;
-    let mut first = String::new();
-    let mut rest = title.trim();
-    while !rest.is_empty() {
-        let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
-        let candidate = if first.is_empty() {
-            word.to_string()
-        } else {
-            format!("{first} {word}")
-        };
-        if !fits(&candidate) {
+    wrap_lines(title, style, max_width, 2)
+}
+
+/// Wrap text to at most `max_lines` by drawn width, ending with "..." if cut.
+fn wrap_lines(
+    text: &str,
+    style: crate::app::typography::UiTextStyle,
+    max_width: i32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() && lines.len() < max_lines {
+        let mut line = String::new();
+        let whole = rest;
+        while !rest.is_empty() {
+            let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if style.text_width(&candidate) > max_width {
+                break;
+            }
+            line = candidate;
+            rest = tail.trim_start();
+        }
+        let cut = !rest.is_empty() && (line.is_empty() || lines.len() + 1 == max_lines);
+        if cut {
+            lines.push(fit_line(whole, style, max_width));
             break;
         }
-        first = candidate;
-        rest = tail.trim_start();
+        lines.push(line);
     }
-    if rest.is_empty() {
-        return vec![first];
-    }
-    let mut last = rest.to_string();
-    if !fits(&last) {
-        while !last.is_empty() && !fits(&format!("{}...", last.trim_end())) {
-            last.pop();
-        }
-        last = format!("{}...", last.trim_end());
-    }
-    if first.is_empty() {
-        vec![last]
-    } else {
-        vec![first, last]
-    }
+    lines
 }
 
 fn truncate(value: &str, max_chars: usize) -> String {
