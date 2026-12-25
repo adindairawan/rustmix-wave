@@ -3431,6 +3431,28 @@ mod firmware {
                     sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW,
                 );
             }
+
+            // The Power key also drives PWR_OUT (GPIO1): low when released, high
+            // while pressed. Wait for release so the press that started sleep
+            // cannot wake it, and leave the wake off if the line stays high.
+            let _ = sys::rtc_gpio_init(sys::gpio_num_t_GPIO_NUM_1);
+            let _ = sys::rtc_gpio_set_direction(
+                sys::gpio_num_t_GPIO_NUM_1,
+                sys::rtc_gpio_mode_t_RTC_GPIO_MODE_INPUT_ONLY,
+            );
+            let _ = sys::rtc_gpio_pullup_dis(sys::gpio_num_t_GPIO_NUM_1);
+            let _ = sys::rtc_gpio_pulldown_dis(sys::gpio_num_t_GPIO_NUM_1);
+            for _ in 0..60 {
+                FreeRtos::delay_ms(50);
+                if sys::rtc_gpio_get_level(sys::gpio_num_t_GPIO_NUM_1) == 0 {
+                    break;
+                }
+            }
+            // Let contact bounce settle before the final check.
+            FreeRtos::delay_ms(50);
+            if sys::rtc_gpio_get_level(sys::gpio_num_t_GPIO_NUM_1) == 0 {
+                let _ = sys::esp_sleep_enable_ext0_wakeup(sys::gpio_num_t_GPIO_NUM_1, 1);
+            }
             if let Some(wake_seconds) = alarm_wakeup_seconds {
                 let _ = sys::esp_sleep_enable_timer_wakeup(wake_seconds.saturating_mul(1_000_000));
             }

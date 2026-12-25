@@ -21,7 +21,7 @@ BUSY           GPIO3
 ```text
 Rotary wheel / Select   Primary UI navigation
 BOOT                    GPIO0, short contextual action, long hierarchical Back
-Power key               AXP2101 PEK short / long interrupts
+Power key               AXP2101 PEK short / long interrupts; PWR_OUT on GPIO1, high while pressed
 ```
 
 Power-key product behavior:
@@ -29,7 +29,7 @@ Power-key product behavior:
 ```text
 Short Power press   Open display-maintenance menu
 Long Power press    Enter random sleep-image mode
-Wake Power press    Start after full power-off (no upcoming alarm, no USB)
+Wake Power press    Start after full power-off, or restart from deep sleep
 Wake BOOT press     Restart from deep sleep (upcoming alarm or USB present)
 ```
 

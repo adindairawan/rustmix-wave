@@ -19,7 +19,7 @@ Run this checklist after a release build or any cross-cutting runtime change.
 3. Press Power briefly, select Cancel, and confirm no sleep transition.
 4. Hold Power and confirm random sleep-image mode starts and network services suspend.
 5. With no alarm enabled and USB disconnected, press Power and confirm the device starts.
-6. Repeat sleep entry with an upcoming alarm, press BOOT, and confirm the device restarts.
+6. Repeat sleep entry with an upcoming alarm and confirm the device stays asleep after Power is released. Press Power and confirm it restarts, then repeat with BOOT.
 7. Snooze a ringing alarm, enter sleep, and confirm it rings again at the snooze time.
 8. Enter sleep with an alarm several minutes away and confirm the device wakes early and rings on time.
 9. Change an alarm time on the device, enter sleep, wake it, and confirm the new time is kept.
