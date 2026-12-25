@@ -120,7 +120,7 @@ The physical Power key does not write the panel directly. A short Power press op
 ```text
 Power short press -> display-maintenance menu
 Power long press  -> sleep-image mode
-Power wake press  -> cold start after AXP2101 power-off
+Power wake press  -> cold start after AXP2101 power-off, or restart from deep sleep
 BOOT wake press   -> restart from ESP32-S3 deep sleep
 ```
 
